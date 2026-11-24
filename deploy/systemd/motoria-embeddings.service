@@ -8,7 +8,7 @@ Type=simple
 User=prosuco
 Group=prosuco
 WorkingDirectory=/home/prosuco/SINAGERSAT/BaseData
-ExecStart=/home/prosuco/SINAGERSAT/BaseData/venv/bin/uvicorn services.motoria_embeddings.main:app --host 127.0.0.1 --port 8001 --workers 2
+ExecStart=/home/prosuco/SINAGERSAT/BaseData/venv/bin/uvicorn services.motoria_embeddings.main:app --host 127.0.0.1 --port 8001 --workers 1
 Restart=on-failure
 RestartSec=10
 Environment=PATH=/home/prosuco/SINAGERSAT/BaseData/venv/bin:/usr/bin:/bin
@@ -19,6 +19,7 @@ Environment=MKL_NUM_THREADS=1
 Environment=NUMEXPR_NUM_THREADS=1
 Environment=VECLIB_MAXIMUM_THREADS=1
 Environment=HF_HUB_OFFLINE=1
+Environment=EMBEDDINGS_LOCAL_CACHE_DIR=/home/prosuco/.cache/motoria-embeddings
 
 [Install]
 WantedBy=multi-user.target

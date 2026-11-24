@@ -111,7 +111,7 @@ Type=simple
 User=${REAL_USER}
 Group=$(id -gn "$REAL_USER")
 WorkingDirectory=${PROJECT_DIR}
-ExecStart=${PROJECT_DIR}/venv/bin/uvicorn services.motoria_embeddings.main:app --host 127.0.0.1 --port 8001 --workers 2
+ExecStart=${PROJECT_DIR}/venv/bin/uvicorn services.motoria_embeddings.main:app --host 127.0.0.1 --port 8001 --workers 1
 Restart=on-failure
 RestartSec=10
 Environment=PATH=${PROJECT_DIR}/venv/bin:/usr/bin:/bin
