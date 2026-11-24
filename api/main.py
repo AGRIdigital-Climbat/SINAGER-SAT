@@ -24,10 +24,12 @@ from .rida.router_eventos import router as rida_eventos_router
 from .rida.necesidades import necesidades_router
 from .rida.solicitudes import solicitudes_router
 from .ayuda_humanitaria import ayuda_humanitaria_router
+from .umee import umee_router
 from .sinb.router_v2 import router as sinb_router
 from .sinb.router_ndvi import router as ndvi_router
 from .motor_ia.router import router as motor_ia_router
 from .publico.router import router as publico_router
+from .ond.router import router as ond_router
 from .audit import AuditMiddleware
 
 TAGS_METADATA_V1 = [
@@ -102,10 +104,12 @@ V2_ROUTERS = [
     ("rida_necesidades", necesidades_router),
     ("rida_solicitudes", solicitudes_router),
     ("ayuda_humanitaria", ayuda_humanitaria_router),
+    ("umee", umee_router),
     ("sinb", sinb_router),
     ("sinb_ndvi", ndvi_router),
     ("motor_ia", motor_ia_router),
     ("publico", publico_router),
+    ("ond", ond_router),
 ]
 
 app = FastAPI(
