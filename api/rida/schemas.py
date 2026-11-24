@@ -1,4 +1,6 @@
 from datetime import date, datetime
+from uuid import UUID
+
 from pydantic import BaseModel, Field
 
 
@@ -40,7 +42,8 @@ class CatTipoDiscapacidadResponse(BaseModel):
 # ============================================================================
 
 class IntegranteBase(BaseModel):
-    id_integrante_off: str | None = Field(None, description="ID único offline (generado por dispositivo)")
+    uuid_integrante: UUID | None = Field(None, description="UUID estable para sync offline (generado por el cliente, inmutable; clave idempotente)")
+    id_integrante_off: str | None = Field(None, description="Código/ID visible offline (legible), se conserva para UI/compatibilidad")
     sexo: str | None = Field(None, description="M o F")
     fecha_nacimiento: date | None = None
     numero_documento: str | None = Field(None, max_length=20, description="Número de carnet o certificado")
@@ -66,7 +69,9 @@ class IntegranteUpdate(IntegranteBase):
 
 class IntegranteResponse(BaseModel):
     id_integrante: int
+    uuid_integrante: UUID | None = None
     id_familia: int
+    uuid_familia: UUID | None = None
     id_integrante_off: str | None = None
     sexo: str | None = None
     fecha_nacimiento: date | None = None
@@ -93,7 +98,8 @@ class IntegranteResponse(BaseModel):
 # ============================================================================
 
 class UbicacionFamiliaBase(BaseModel):
-    id_ubicacion_off: str | None = Field(None, description="ID único offline (generado por dispositivo)")
+    uuid_ubicacion: UUID | None = Field(None, description="UUID estable para sync offline (generado por el cliente, inmutable; clave idempotente)")
+    id_ubicacion_off: str | None = Field(None, description="Código/ID visible offline (legible), se conserva para UI/compatibilidad")
     coordenada_lat: float | None = Field(None, ge=-90, le=90)
     coordenada_lon: float | None = Field(None, ge=-180, le=180)
     id_cat_tipo_albergue: int | None = None
@@ -101,8 +107,9 @@ class UbicacionFamiliaBase(BaseModel):
 
 class UbicacionFamiliaNested(UbicacionFamiliaBase):
     """Ubicación dentro de un payload de sync/familia; el vínculo offline a la
-    familia se expresa con id_familia_off."""
-    id_familia_off: str | None = Field(None, description="Resuelve id_familia en sync offline")
+    familia se expresa con uuid_familia (preferido) o id_familia_off (compat)."""
+    uuid_familia: UUID | None = Field(None, description="Resuelve id_familia en sync offline (preferido)")
+    id_familia_off: str | None = Field(None, description="Resuelve id_familia en sync offline (compatibilidad)")
 
 
 class UbicacionFamiliaCreate(UbicacionFamiliaBase):
@@ -115,6 +122,7 @@ class UbicacionFamiliaUpdate(UbicacionFamiliaBase):
 
 class UbicacionFamiliaResponse(BaseModel):
     id_ubicacion_familia: int
+    uuid_ubicacion: UUID | None = None
     id_ubicacion_off: str | None = None
     coordenada_lat: float | None = None
     coordenada_lon: float | None = None
@@ -130,7 +138,8 @@ class UbicacionFamiliaResponse(BaseModel):
 # ============================================================================
 
 class FamiliaBase(BaseModel):
-    id_familia_off: str | None = Field(None, description="ID único offline (generado por dispositivo)")
+    uuid_familia: UUID | None = Field(None, description="UUID estable para sync offline (generado por el cliente, inmutable; clave idempotente)")
+    id_familia_off: str | None = Field(None, description="Código/ID visible offline (legible), se conserva para UI/compatibilidad")
     id_edan_localidad: int | None = None
     id_necesidad: int | None = None
     observacion: str | None = None
@@ -146,6 +155,7 @@ class FamiliaUpdate(FamiliaBase):
 
 class FamiliaResponse(BaseModel):
     id_familia: int
+    uuid_familia: UUID | None = None
     id_familia_off: str | None = None
     id_formulario: int
     id_edan_localidad: int | None = None
@@ -168,7 +178,7 @@ class FamiliaResponse(BaseModel):
 # ============================================================================
 
 class FormularioRidaCreate(BaseModel):
-    id_edan_localidad: int = Field(..., description="FK a edan.edan_localidades (UNIQUE: un formulario por localidad)")
+    id_edan_localidad: int = Field(..., description="FK a edan.edan_localidades (UNIQUE: un formulario por localidad). Habilitacion online obligatoria; ancla offline.")
     id_edan: int | None = Field(None, description="FK a edan.edan aprobado (estado 3 ó 5). Si falta se usa el del EDAN de la localidad")
     id_estado: int | None = Field(1, description="FK a rida.cat_estado_formulario (default: PENDIENTE=1)")
 
@@ -210,8 +220,9 @@ class FormularioRidaResponse(BaseModel):
 
 class IntegranteNested(IntegranteBase):
     """Integrante dentro de un payload de sync; el vínculo offline a la familia
-    se expresa con id_familia_off."""
-    id_familia_off: str | None = Field(None, description="Resuelve id_familia en sync offline")
+    se expresa con uuid_familia (preferido) o id_familia_off (compat)."""
+    uuid_familia: UUID | None = Field(None, description="Resuelve id_familia en sync offline (preferido)")
+    id_familia_off: str | None = Field(None, description="Resuelve id_familia en sync offline (compatibilidad)")
 
 
 class EmpadronamientoSyncIn(BaseModel):

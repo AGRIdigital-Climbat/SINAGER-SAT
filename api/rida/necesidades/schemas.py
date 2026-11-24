@@ -1,5 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
+from uuid import UUID
+
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -123,7 +125,8 @@ class NecesidadBase(BaseModel):
 
 
 class NecesidadCreate(NecesidadBase):
-    id_necesidad_off: str | None = Field(None, description="ID único offline para sincronización")
+    uuid_necesidad: UUID | None = Field(None, description="UUID estable para sync offline (generado por el cliente, inmutable; clave idempotente)")
+    id_necesidad_off: str | None = Field(None, description="Código/ID visible offline (legible), se conserva para UI/compatibilidad")
     id_formulario: int | None = Field(None, description="Solo validación: si se envía, la familia debe pertenecer a este formulario (no se persiste)")
 
 
@@ -138,7 +141,9 @@ class NecesidadUpdate(BaseModel):
 
 class NecesidadResponse(BaseModel):
     id_necesidad: int
+    uuid_necesidad: UUID | None = None
     id_familia: int | None
+    uuid_familia: UUID | None = None
     id_formulario: int | None = Field(None, description="Derivado de familia.id_formulario (no es columna propia)")
     id_necesidad_off: str | None
     id_articulo: int | None = None
@@ -165,10 +170,12 @@ class NecesidadResponse(BaseModel):
 # ============================================================================
 
 class NecesidadSyncIn(BaseModel):
+    uuid_necesidad: UUID | None = Field(None, description="UUID estable de la necesidad (clave idempotente)")
     id_necesidad_off: str | None = None
     id_formulario: int | None = None
     id_familia: int | None = None
-    id_familia_off: str | None = None
+    uuid_familia: UUID | None = Field(None, description="Resuelve id_familia en sync offline (preferido)")
+    id_familia_off: str | None = Field(None, description="Resuelve id_familia en sync offline (compatibilidad)")
     id_articulo: int | None = None
     id_categoria_ayuda: int | None = None
     cantidad: Decimal | None = Field(None, ge=0)

@@ -131,6 +131,17 @@ def _parse_fecha(fecha: str | None):
     return dt
 
 
+def _norm_uuid(val):
+    """Normaliza UUID (str/UUID) para params SQL; None/'' -> None."""
+    if val is None or val == "":
+        return None
+    try:
+        from uuid import UUID as _UUID
+        return str(_UUID(str(val)))
+    except Exception:
+        raise HTTPException(status_code=422, detail=f"UUID inválido: {val}")
+
+
 def _page_clause(skip: int = 0, limit: int = 50, todos: bool = False) -> tuple[str, dict]:
     """Cláusula LIMIT/OFFSET. Si `todos=True` devuelve todo sin paginar."""
     if todos:
@@ -459,7 +470,7 @@ def mis_formularios(db: Session, user: dict, f: dict | None = None,
 # ============================================================================
 
 SQL_FAMILIA = """
-SELECT fa.id_familia, fa.id_familia_off, fa.id_formulario, fa.id_edan_localidad,
+SELECT fa.id_familia, fa.uuid_familia, fa.id_familia_off, fa.id_formulario, fa.id_edan_localidad,
        fa.id_ubicacion_familia, fa.id_necesidad, fa.observacion,
        fa.fecha_creacion, fa.fecha_modificacion,
        el.localidad AS localidad_nombre,
@@ -564,7 +575,7 @@ def _pasar_a_en_proceso_si_habilitado(db: Session, id_formulario: int | None) ->
 
 
 def crear_familia(db: Session, data: dict, uid: int) -> dict:
-    """Crea una familia (UPSERT por id_familia_off si llega una existente)."""
+    """Crea una familia (upsert idempotente por uuid_familia; compat id_familia_off)."""
     if not data.get("id_formulario"):
         raise HTTPException(status_code=422, detail="id_formulario es obligatorio")
     _validar_familia_data(db, data)
@@ -577,32 +588,36 @@ def crear_familia(db: Session, data: dict, uid: int) -> dict:
         if frm and frm["id_edan_localidad"] is not None:
             data["id_edan_localidad"] = frm["id_edan_localidad"]
 
+    uuid_val = _norm_uuid(data.get("uuid_familia"))
+    if uuid_val:
+        data["uuid_familia"] = uuid_val
     off = data.get("id_familia_off")
-    if off:
+
+    existing = None
+    if uuid_val:
+        existing = _row(db, "SELECT id_familia FROM rida.familia WHERE uuid_familia = :u",
+                        {"u": uuid_val})
+    if not existing and off:
         existing = _row(db, "SELECT id_familia FROM rida.familia WHERE id_familia_off = :off",
                         {"off": off})
-        if existing:
-            return actualizar_familia(db, existing["id_familia"], data)
+    if existing:
+        return actualizar_familia(db, existing["id_familia"], data)
 
-    cols = ["id_familia_off", "id_formulario", "id_edan_localidad",
+    cols = ["uuid_familia", "id_familia_off", "id_formulario", "id_edan_localidad",
             "id_necesidad", "observacion"]
-    present = [k for k in cols if data.get(k) is not None]
+    present = [k for k in cols if data.get(k) is not None and data.get(k) != ""]
     if not present:
         present = ["id_formulario"]
+    params = {k: data[k] for k in present}
     result = _row(
         db,
         f"INSERT INTO rida.familia ({', '.join(present)}) "
         f"VALUES ({', '.join(':' + k for k in present)}) RETURNING id_familia",
-        {k: data[k] for k in present},
+        params,
     )
     id_familia = result["id_familia"]
     _pasar_a_en_proceso_si_habilitado(db, data["id_formulario"])
     db.commit()
-
-    if off:
-        db.execute(text("UPDATE rida.familia SET id_familia_off = :off WHERE id_familia = :id"),
-                   {"off": off, "id": id_familia})
-        db.commit()
     return get_familia(db, id_familia)
 
 
@@ -645,15 +660,17 @@ def eliminar_familia(db: Session, id_familia: int) -> bool:
 # ============================================================================
 
 SQL_INTEGRANTE = """
-SELECT i.id_integrante, i.id_familia, i.id_integrante_off, i.sexo,
+SELECT i.id_integrante, i.uuid_integrante, i.id_familia, i.id_integrante_off, i.sexo,
        i.fecha_nacimiento, i.numero_documento, i.tipo_documento,
        i.id_parentesco, i.es_jefe, i.gestante_semanas, i.lactante_meses,
        i.id_discapacidad, i.id_enfermedad, i.telefono, i.nombre, i.apellido,
        i.fecha_creacion, i.fecha_modificacion,
+       fa.uuid_familia,
        p.nombre AS parentesco_nombre,
        d.nombre AS discapacidad_nombre,
        e.nombre AS enfermedad_nombre
 FROM rida.integrante i
+LEFT JOIN rida.familia fa ON fa.id_familia = i.id_familia
 LEFT JOIN rida.cat_parentesco p ON p.id_parentesco = i.id_parentesco
 LEFT JOIN rida.cat_tipo_discapacidad d ON d.id_discapacidad = i.id_discapacidad
 LEFT JOIN rida.cat_enfermedad_cronica e ON e.id_enfermedad = i.id_enfermedad
@@ -747,34 +764,42 @@ def _unico_jefe(db: Session, id_familia: int, id_integrante: int | None) -> None
 
 
 def crear_integrante(db: Session, data: dict) -> dict:
-    """Crea un integrante (UPSERT por id_integrante_off si llega uno existente)."""
+    """Crea un integrante (upsert idempotente por uuid_integrante; compat id_integrante_off)."""
     if not data.get("id_familia"):
         raise HTTPException(status_code=422, detail="id_familia es obligatorio")
     if not _row(db, "SELECT 1 FROM rida.familia WHERE id_familia = :id", {"id": data["id_familia"]}):
         raise HTTPException(status_code=400, detail="La familia no existe")
     _validar_integrante(db, data, id_integrante=None)
-    
+
     # Normalizar tipo_documento
     if data.get("tipo_documento"):
         data["tipo_documento"] = data["tipo_documento"].upper()
     else:
         data["tipo_documento"] = "CARNET"
-    
+
     # Mapear numero_ci antiguo a numero_documento si existe
     if data.get("numero_ci") and not data.get("numero_documento"):
         data["numero_documento"] = data["numero_ci"]
 
+    uuid_val = _norm_uuid(data.get("uuid_integrante"))
+    if uuid_val:
+        data["uuid_integrante"] = uuid_val
     off = data.get("id_integrante_off")
-    if off:
+
+    existing = None
+    if uuid_val:
+        existing = _row(db, "SELECT id_integrante FROM rida.integrante WHERE uuid_integrante = :u",
+                        {"u": uuid_val})
+    if not existing and off:
         existing = _row(db, "SELECT id_integrante FROM rida.integrante WHERE id_integrante_off = :off",
                         {"off": off})
-        if existing:
-            return actualizar_integrante(db, existing["id_integrante"], data)
+    if existing:
+        return actualizar_integrante(db, existing["id_integrante"], data)
 
-    cols = ["id_familia", "id_integrante_off", "sexo", "fecha_nacimiento", "numero_documento",
+    cols = ["id_familia", "uuid_integrante", "id_integrante_off", "sexo", "fecha_nacimiento", "numero_documento",
             "tipo_documento", "id_parentesco", "es_jefe", "gestante_semanas", "lactante_meses",
             "id_discapacidad", "id_enfermedad", "telefono", "nombre", "apellido"]
-    present = [k for k in cols if data.get(k) is not None]
+    present = [k for k in cols if data.get(k) is not None and data.get(k) != ""]
     if not present:
         present = ["id_familia", "nombre", "apellido"]
     result = _row(
@@ -836,7 +861,7 @@ def eliminar_integrante(db: Session, id_integrante: int) -> bool:
 # ============================================================================
 
 SQL_UBICACION = """
-SELECT u.id_ubicacion_familia, u.id_ubicacion_off, u.coordenada_lat,
+SELECT u.id_ubicacion_familia, u.uuid_ubicacion, u.id_ubicacion_off, u.coordenada_lat,
        u.coordenada_lon, u.id_familia, u.id_cat_tipo_albergue,
        u.fecha_creacion, u.fecha_modificacion,
        ta.nombre AS tipo_albergue_nombre
@@ -885,23 +910,31 @@ def _validar_ubicacion(db: Session, data: dict) -> None:
 
 
 def crear_ubicacion(db: Session, data: dict) -> dict:
-    """Crea la ubicación GPS de una familia (UPSERT por id_ubicacion_off)."""
+    """Crea la ubicación GPS de una familia (upsert idempotente por uuid_ubicacion; compat id_ubicacion_off)."""
     if not data.get("id_familia"):
         raise HTTPException(status_code=422, detail="id_familia es obligatorio")
     if not _row(db, "SELECT 1 FROM rida.familia WHERE id_familia = :id", {"id": data["id_familia"]}):
         raise HTTPException(status_code=400, detail="La familia no existe")
     _validar_ubicacion(db, data)
 
+    uuid_val = _norm_uuid(data.get("uuid_ubicacion"))
+    if uuid_val:
+        data["uuid_ubicacion"] = uuid_val
     off = data.get("id_ubicacion_off")
-    if off:
+
+    existing = None
+    if uuid_val:
+        existing = _row(db, "SELECT id_ubicacion_familia FROM rida.ubicacion_familia WHERE uuid_ubicacion = :u",
+                        {"u": uuid_val})
+    if not existing and off:
         existing = _row(db, "SELECT id_ubicacion_familia FROM rida.ubicacion_familia WHERE id_ubicacion_off = :off",
                         {"off": off})
-        if existing:
-            return actualizar_ubicacion(db, existing["id_ubicacion_familia"], data)
+    if existing:
+        return actualizar_ubicacion(db, existing["id_ubicacion_familia"], data)
 
-    cols = ["id_ubicacion_off", "coordenada_lat", "coordenada_lon",
+    cols = ["uuid_ubicacion", "id_ubicacion_off", "coordenada_lat", "coordenada_lon",
             "id_familia", "id_cat_tipo_albergue"]
-    present = [k for k in cols if data.get(k) is not None]
+    present = [k for k in cols if data.get(k) is not None and data.get(k) != ""]
     if not present:
         present = ["id_familia"]
     result = _row(
@@ -1007,9 +1040,11 @@ def sync_formulario(db: Session, data: dict, uid: int) -> dict:
 
 
 def sync_familia(db: Session, data: dict, uid: int) -> dict:
-    """Upsert de familia por id_familia_off. Si solo llega id_edan_localidad,
-    resuelve el id_formulario del empadronamiento de esa localidad."""
+    """Upsert de familia por uuid_familia (preferido) o id_familia_off.
+    Habilitación online previa: resuelve id_formulario por id_edan_localidad."""
     fam = dict(data)
+    if fam.get("uuid_familia"):
+        fam["uuid_familia"] = _norm_uuid(fam.get("uuid_familia"))
     if not fam.get("id_formulario") and fam.get("id_edan_localidad"):
         f = _row(db, "SELECT id_formulario FROM rida.formulario_rida WHERE id_edan_localidad = :id",
                  {"id": fam["id_edan_localidad"]})
@@ -1017,41 +1052,57 @@ def sync_familia(db: Session, data: dict, uid: int) -> dict:
             fam["id_formulario"] = f["id_formulario"]
     if not fam.get("id_formulario"):
         raise HTTPException(status_code=422,
-                            detail="No se pudo resolver id_formulario (falta empadronar la localidad)")
+                            detail="No se pudo resolver id_formulario (falta empadronar/habilitar la localidad)")
     detalle = crear_familia(db, fam, uid)
-    return {"id_familia_off": fam.get("id_familia_off"),
+    return {"uuid_familia": detalle.get("uuid_familia"), "id_familia_off": fam.get("id_familia_off"),
             "id_familia": detalle["id_familia"], "aplicado": True, "data": detalle}
 
 
 def sync_integrante(db: Session, data: dict) -> dict:
-    """Upsert de integrante por id_integrante_off. id_familia se resuelve
-    por id_familia_off cuando el cliente manda ese vínculo offline."""
+    """Upsert de integrante por uuid_integrante. id_familia se resuelve por
+    uuid_familia (preferido) o id_familia_off."""
     intg = dict(data)
-    if not intg.get("id_familia") and intg.get("id_familia_off"):
-        fam = _row(db, "SELECT id_familia FROM rida.familia WHERE id_familia_off = :off",
-                   {"off": intg["id_familia_off"]})
-        if fam:
-            intg["id_familia"] = fam["id_familia"]
+    if intg.get("uuid_integrante"):
+        intg["uuid_integrante"] = _norm_uuid(intg.get("uuid_integrante"))
     if not intg.get("id_familia"):
-        raise HTTPException(status_code=422, detail="No se pudo resolver id_familia")
+        if intg.get("uuid_familia"):
+            fam = _row(db, "SELECT id_familia FROM rida.familia WHERE uuid_familia = :u",
+                       {"u": _norm_uuid(intg["uuid_familia"])})
+            if fam:
+                intg["id_familia"] = fam["id_familia"]
+        if not intg.get("id_familia") and intg.get("id_familia_off"):
+            fam = _row(db, "SELECT id_familia FROM rida.familia WHERE id_familia_off = :off",
+                       {"off": intg["id_familia_off"]})
+            if fam:
+                intg["id_familia"] = fam["id_familia"]
+    if not intg.get("id_familia"):
+        raise HTTPException(status_code=422, detail="No se pudo resolver id_familia (envíe id_familia, uuid_familia o id_familia_off)")
     detalle = crear_integrante(db, intg)
-    return {"id_integrante_off": intg.get("id_integrante_off"),
+    return {"uuid_integrante": detalle.get("uuid_integrante"), "id_integrante_off": intg.get("id_integrante_off"),
             "id_integrante": detalle["id_integrante"], "aplicado": True, "data": detalle}
 
 
 def sync_ubicacion(db: Session, data: dict) -> dict:
-    """Upsert de ubicación por id_ubicacion_off. id_familia se resuelve
-    por id_familia_off cuando el cliente manda ese vínculo offline."""
+    """Upsert de ubicación por uuid_ubicacion. id_familia se resuelve por
+    uuid_familia (preferido) o id_familia_off."""
     ubi = dict(data)
-    if not ubi.get("id_familia") and ubi.get("id_familia_off"):
-        fam = _row(db, "SELECT id_familia FROM rida.familia WHERE id_familia_off = :off",
-                   {"off": ubi["id_familia_off"]})
-        if fam:
-            ubi["id_familia"] = fam["id_familia"]
+    if ubi.get("uuid_ubicacion"):
+        ubi["uuid_ubicacion"] = _norm_uuid(ubi.get("uuid_ubicacion"))
     if not ubi.get("id_familia"):
-        raise HTTPException(status_code=422, detail="No se pudo resolver id_familia")
+        if ubi.get("uuid_familia"):
+            fam = _row(db, "SELECT id_familia FROM rida.familia WHERE uuid_familia = :u",
+                       {"u": _norm_uuid(ubi["uuid_familia"])})
+            if fam:
+                ubi["id_familia"] = fam["id_familia"]
+        if not ubi.get("id_familia") and ubi.get("id_familia_off"):
+            fam = _row(db, "SELECT id_familia FROM rida.familia WHERE id_familia_off = :off",
+                       {"off": ubi["id_familia_off"]})
+            if fam:
+                ubi["id_familia"] = fam["id_familia"]
+    if not ubi.get("id_familia"):
+        raise HTTPException(status_code=422, detail="No se pudo resolver id_familia (envíe id_familia, uuid_familia o id_familia_off)")
     detalle = crear_ubicacion(db, ubi)
-    return {"id_ubicacion_off": ubi.get("id_ubicacion_off"),
+    return {"uuid_ubicacion": detalle.get("uuid_ubicacion"), "id_ubicacion_off": ubi.get("id_ubicacion_off"),
             "id_ubicacion_familia": detalle["id_ubicacion_familia"], "aplicado": True, "data": detalle}
 
 

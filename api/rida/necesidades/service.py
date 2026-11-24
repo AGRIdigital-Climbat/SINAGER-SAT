@@ -16,6 +16,16 @@ def _rows(db: Session, query: str, params: dict | None = None) -> list[dict]:
     return [dict(row._mapping) for row in result]
 
 
+def _norm_uuid(val):
+    if val is None or val == "":
+        return None
+    try:
+        from uuid import UUID as _UUID
+        return str(_UUID(str(val)))
+    except Exception:
+        raise HTTPException(status_code=422, detail=f"UUID inválido: {val}")
+
+
 # ============================================================================
 #  CATÁLOGOS - CATEGORÍAS
 # ============================================================================
@@ -373,7 +383,7 @@ def listar_necesidades(db: Session, filters: dict, skip: int = 0, limit: int = 5
     if not todos:
         page_params = {"limit": limit, "skip": skip}
     data_sql = f"""
-        SELECT n.id_necesidad, n.id_familia, fa.id_formulario, n.id_necesidad_off,
+        SELECT n.id_necesidad, n.uuid_necesidad, n.id_familia, fa.uuid_familia, fa.id_formulario, n.id_necesidad_off,
                n.id_articulo, a.nombre as articulo_nombre, a.codigo as articulo_codigo,
                n.id_categoria_ayuda, c.nombre as categoria_nombre,
                COALESCE(a.unidad_de_medida, n.unidad_de_medida) as unidad_de_medida,
@@ -397,7 +407,7 @@ def listar_necesidades(db: Session, filters: dict, skip: int = 0, limit: int = 5
 
 def get_necesidad(db: Session, id_necesidad: int) -> dict | None:
     return _row(db, """
-        SELECT n.id_necesidad, n.id_familia, fa.id_formulario, n.id_necesidad_off,
+        SELECT n.id_necesidad, n.uuid_necesidad, n.id_familia, fa.uuid_familia, fa.id_formulario, n.id_necesidad_off,
                n.id_articulo, a.nombre as articulo_nombre, a.codigo as articulo_codigo,
                n.id_categoria_ayuda, c.nombre as categoria_nombre,
                COALESCE(a.unidad_de_medida, n.unidad_de_medida) as unidad_de_medida,
@@ -443,15 +453,29 @@ def crear_necesidad(db: Session, data: dict, user_id: int | None = None) -> dict
     if id_formulario is not None and fam["id_formulario"] != id_formulario:
         raise HTTPException(status_code=400, detail=f"La familia {id_familia} no pertenece al formulario {id_formulario}")
 
+    uuid_val = _norm_uuid(data.get("uuid_necesidad"))
+    if uuid_val:
+        data["uuid_necesidad"] = uuid_val
+        existente = _row(db, "SELECT id_necesidad FROM rida.necesidad WHERE uuid_necesidad = :u",
+                         {"u": uuid_val})
+        if existente:
+            return actualizar_necesidad(db, existente["id_necesidad"], data)
+    if data.get("id_necesidad_off"):
+        existente = _row(db, "SELECT id_necesidad FROM rida.necesidad WHERE id_necesidad_off = :off",
+                         {"off": data["id_necesidad_off"]})
+        if existente:
+            return actualizar_necesidad(db, existente["id_necesidad"], data)
+
     result = _row(db, """
         INSERT INTO rida.necesidad 
-            (id_familia, id_categoria_ayuda, id_articulo, cantidad, prioridad,
+            (uuid_necesidad, id_familia, id_categoria_ayuda, id_articulo, cantidad, prioridad,
              estado, id_necesidad_off, fuente)
         VALUES 
-            (:id_familia, :id_categoria, :id_articulo, :cantidad, :prioridad,
+            (:uuid_necesidad, :id_familia, :id_categoria, :id_articulo, :cantidad, :prioridad,
              :estado, :id_off, 'manual')
         RETURNING id_necesidad
     """, {
+        "uuid_necesidad": uuid_val,
         "id_familia": id_familia,
         "id_categoria": id_categoria,
         "id_articulo": id_articulo,
@@ -525,10 +549,19 @@ def sync_necesidades(db: Session, batch: list[dict], user_id: int | None = None)
     for raw_item in batch:
         try:
             item = raw_item if isinstance(raw_item, dict) else raw_item.model_dump(exclude_unset=True)
+            if item.get("uuid_necesidad"):
+                item["uuid_necesidad"] = _norm_uuid(item.get("uuid_necesidad"))
 
             id_familia = None
-
-            if item.get("id_familia_off"):
+            # resolver familia: uuid_familia (preferido) -> id_familia_off -> id_familia
+            if item.get("uuid_familia"):
+                fam = _row(db, "SELECT id_familia FROM rida.familia WHERE uuid_familia = :u",
+                           {"u": _norm_uuid(item["uuid_familia"])})
+                if fam:
+                    id_familia = fam["id_familia"]
+                else:
+                    raise HTTPException(status_code=400, detail=f"Familia uuid '{item['uuid_familia']}' no encontrada")
+            elif item.get("id_familia_off"):
                 fam = _row(db, "SELECT id_familia FROM rida.familia WHERE id_familia_off = :off", {"off": item["id_familia_off"]})
                 if fam:
                     id_familia = fam["id_familia"]
@@ -541,9 +574,10 @@ def sync_necesidades(db: Session, batch: list[dict], user_id: int | None = None)
                     raise HTTPException(status_code=404, detail=f"La familia {id_familia} no existe")
 
             if not id_familia:
-                raise HTTPException(status_code=400, detail="Se requiere id_familia o id_familia_off")
+                raise HTTPException(status_code=400, detail="Se requiere id_familia, uuid_familia o id_familia_off")
 
             data = {
+                "uuid_necesidad": item.get("uuid_necesidad"),
                 "id_familia": id_familia,
                 "id_articulo": item.get("id_articulo"),
                 "id_categoria_ayuda": item.get("id_categoria_ayuda"),
@@ -552,50 +586,58 @@ def sync_necesidades(db: Session, batch: list[dict], user_id: int | None = None)
                 "estado": item.get("estado", False),
                 "id_necesidad_off": item.get("id_necesidad_off"),
             }
-            
-            if item.get("id_necesidad_off"):
-                existente = _row(db, "SELECT id_necesidad FROM rida.necesidad WHERE id_necesidad_off = :off", {"off": item["id_necesidad_off"]})
-                if existente:
-                    existente_full = get_necesidad(db, existente["id_necesidad"])
-                    if not existente_full:
-                        raise HTTPException(status_code=404, detail="Necesidad offline no encontrada")
 
-                    final_categoria = item.get("id_categoria_ayuda", existente_full["id_categoria_ayuda"])
-                    final_articulo = item.get("id_articulo", existente_full["id_articulo"])
-                    if final_categoria is None:
-                        raise HTTPException(status_code=400, detail="id_categoria_ayuda no puede ser null")
-                    if not validar_categoria_existe(db, final_categoria):
-                        raise HTTPException(status_code=400, detail=f"La categoría {final_categoria} no existe")
-                    if final_articulo is not None:
-                        if not validar_articulo_existe(db, final_articulo):
-                            raise HTTPException(status_code=400, detail=f"El artículo {final_articulo} no existe")
-                        if not validar_articulo_pertenece_categoria(db, final_articulo, final_categoria):
-                            raise HTTPException(status_code=400, detail=f"El artículo {final_articulo} no pertenece a la categoría {final_categoria}")
+            existente = None
+            if item.get("uuid_necesidad"):
+                existente = _row(db, "SELECT id_necesidad, uuid_necesidad FROM rida.necesidad WHERE uuid_necesidad = :u",
+                                 {"u": item["uuid_necesidad"]})
+            if not existente and item.get("id_necesidad_off"):
+                existente = _row(db, "SELECT id_necesidad, uuid_necesidad FROM rida.necesidad WHERE id_necesidad_off = :off",
+                                 {"off": item["id_necesidad_off"]})
+            if existente:
+                existente_full = get_necesidad(db, existente["id_necesidad"])
+                if not existente_full:
+                    raise HTTPException(status_code=404, detail="Necesidad offline no encontrada")
 
-                    fields, params = [], {"id": existente["id_necesidad"]}
-                    for col in update_cols:
-                        if col in item:
-                            if col == "id_categoria_ayuda" and item[col] is None:
-                                raise HTTPException(status_code=400, detail="id_categoria_ayuda no puede ser null")
-                            fields.append(f"{col} = :{col}")
-                            params[col] = item[col]
-                    if fields:
-                        fields.append("fuente = 'manual'")
-                        fields.append("id_regla_necesidad = NULL")
-                        fields.append("fecha_modificacion = NOW()")
-                        db.execute(text(f"UPDATE rida.necesidad SET {', '.join(fields)} WHERE id_necesidad = :id"), params)
-                        db.commit()
-                    
-                    resultados.append({
-                        "id_necesidad_off": item["id_necesidad_off"],
-                        "id_necesidad": existente["id_necesidad"],
-                        "aplicado": True,
-                        "operacion": "UPDATE"
-                    })
-                    continue
-            
+                final_categoria = item.get("id_categoria_ayuda", existente_full["id_categoria_ayuda"])
+                final_articulo = item.get("id_articulo", existente_full["id_articulo"])
+                if final_categoria is None:
+                    raise HTTPException(status_code=400, detail="id_categoria_ayuda no puede ser null")
+                if not validar_categoria_existe(db, final_categoria):
+                    raise HTTPException(status_code=400, detail=f"La categoría {final_categoria} no existe")
+                if final_articulo is not None:
+                    if not validar_articulo_existe(db, final_articulo):
+                        raise HTTPException(status_code=400, detail=f"El artículo {final_articulo} no existe")
+                    if not validar_articulo_pertenece_categoria(db, final_articulo, final_categoria):
+                        raise HTTPException(status_code=400, detail=f"El artículo {final_articulo} no pertenece a la categoría {final_categoria}")
+
+                fields, params = [], {"id": existente["id_necesidad"]}
+                for col in update_cols:
+                    if col in item:
+                        if col == "id_categoria_ayuda" and item[col] is None:
+                            raise HTTPException(status_code=400, detail="id_categoria_ayuda no puede ser null")
+                        fields.append(f"{col} = :{col}")
+                        params[col] = item[col]
+                if fields:
+                    fields.append("fuente = 'manual'")
+                    fields.append("id_regla_necesidad = NULL")
+                    fields.append("fecha_modificacion = NOW()")
+                    db.execute(text(f"UPDATE rida.necesidad SET {', '.join(fields)} WHERE id_necesidad = :id"), params)
+                    db.commit()
+
+                actualizado = get_necesidad(db, existente["id_necesidad"])
+                resultados.append({
+                    "uuid_necesidad": (actualizado or {}).get("uuid_necesidad"),
+                    "id_necesidad_off": item.get("id_necesidad_off"),
+                    "id_necesidad": existente["id_necesidad"],
+                    "aplicado": True,
+                    "operacion": "UPDATE"
+                })
+                continue
+
             resultado = crear_necesidad(db, data, user_id)
             resultados.append({
+                "uuid_necesidad": resultado.get("uuid_necesidad"),
                 "id_necesidad_off": item.get("id_necesidad_off"),
                 "id_necesidad": resultado["id_necesidad"],
                 "aplicado": True,
@@ -604,13 +646,15 @@ def sync_necesidades(db: Session, batch: list[dict], user_id: int | None = None)
             
         except HTTPException as e:
             errores.append({
-                "id_necesidad_off": raw_item.get("id_necesidad_off") if isinstance(raw_item, dict) else getattr(raw_item, "id_necesidad_off", None),
+                "uuid_necesidad": (raw_item.get("uuid_necesidad") if isinstance(raw_item, dict) else getattr(raw_item, "uuid_necesidad", None)),
+                "id_necesidad_off": (raw_item.get("id_necesidad_off") if isinstance(raw_item, dict) else getattr(raw_item, "id_necesidad_off", None)),
                 "error": str(e.detail),
                 "aplicado": False
             })
         except Exception as e:
             errores.append({
-                "id_necesidad_off": raw_item.get("id_necesidad_off") if isinstance(raw_item, dict) else getattr(raw_item, "id_necesidad_off", None),
+                "uuid_necesidad": (raw_item.get("uuid_necesidad") if isinstance(raw_item, dict) else getattr(raw_item, "uuid_necesidad", None)),
+                "id_necesidad_off": (raw_item.get("id_necesidad_off") if isinstance(raw_item, dict) else getattr(raw_item, "id_necesidad_off", None)),
                 "error": str(e),
                 "aplicado": False
             })
