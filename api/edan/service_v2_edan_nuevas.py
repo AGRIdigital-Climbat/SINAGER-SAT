@@ -81,9 +81,21 @@ def _edan_completo(db: Session, user: dict, id_edan: int, modo: str = "detallado
     if not row:
         return None
     edan = _edan_public(db, row)
-    edan["num_localidades"] = db.execute(text(
+    n_loc = db.execute(text(
         "SELECT COUNT(*) FROM edan.edan_localidades WHERE id_edan = :id"),
         {"id": id_edan}).scalar()
+    # Para histórico Excel: num_localidades refleja el número de comunidades
+    # declaradas en LUGAR (contando comas), no el número de filas hijas.
+    if row["procedencia"] == "excel_legacy":
+        loc_row = db.execute(text("""
+            SELECT localidad FROM edan.edan_localidades
+            WHERE id_edan = :id ORDER BY id_edan_localidad LIMIT 1
+        """), {"id": id_edan}).mappings().first()
+        if loc_row and loc_row["localidad"]:
+            n_loc = loc_row["localidad"].count(",") + 1
+        elif n_loc is None or n_loc < 1:
+            n_loc = 1
+    edan["num_localidades"] = n_loc
     comprimido = modo == "compacto"
     out = {
         **edan,
@@ -167,6 +179,11 @@ def listar_edans_nuevo(db: Session, user: dict, f: dict, skip: int, limit: int,
     for r in rows:
         item = _edan_public(db, r)
         item["localidades"] = _localidades_docs(db, user, item["id_edan"])
+        # Histórico Excel: num_localidades = comunidades declaradas en LUGAR.
+        if item.get("procedencia") == "excel_legacy" and item["localidades"]:
+            loc_name = item["localidades"][0].get("cabecera", {}).get("localidad", "")
+            if loc_name:
+                item["num_localidades"] = loc_name.count(",") + 1
         items.append(item)
     return items, total
 

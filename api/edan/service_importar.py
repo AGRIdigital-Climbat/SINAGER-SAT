@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 
 PROCEDENCIA_LEGACY = "excel_legacy"
 ORIGEN_PREFIX = "BD_EDAN"
-ESTADO_EDAN_CERRADO = 5          # estado_edan 'Aprobado ajuste' (producto final)
+ESTADO_EDAN_CERRADO = 3          # estado_edan 'Aprobado' (histórico importado)
 ESTADO_LOCALIDAD_APROBADA = 3    # edan_localidades_estado 'Aprobado UGR'
 TIPO_LOCALIDAD_COMUNIDAD = 2     # tipo_localidad 'Comunidad'
 GRUPO_ETARIO_ADULTO = 3          # grupo_etario 'Adulto de 19-60 años'
@@ -74,6 +74,74 @@ LUGAR_NO_NOMINAL = {
     "SIN DATOS", "POR CONFIRMAR", "S/D", "NACIONAL",
 }
 
+# Mapeo legacy (normalizado sin acentos) tomado de
+# "EDAN 2002-2025Limpia.xlsx" -> hoja "homologacion".
+HOMOLOGACION_LEGACY = {
+    'ASISTENCIA HUMANITARIA TRANSPORTE': 'TRANSPORTE',
+    'BIOLOGICO': 'PLAGAS DE AFECTACION HUMANA',
+    'CONFLICTOS SOCIALES': 'CONFLICTOS SOCIALES',
+    'CONTAMINACION': 'CONTAMINACION DEL SUELO',
+    'CUARENTENA EPIDEMIA': 'PLAGAS DE AFECTACION HUMANA',
+    'DERRUMBE': 'DERRUMBES',
+    'DESBORDES': 'DESBORDES',
+    'DESLIZAMIENTO': 'DESLIZAMIENTOS',
+    'DESLIZAMIENTO E INTENSAS LLUVIAS': 'DESLIZAMIENTOS',
+    'DESLIZAMIENTO Y GRANIZADA': 'DESLIZAMIENTOS',
+    'DESLIZAMIENTO Y RIADAS': 'DESLIZAMIENTOS',
+    'DESLIZAMIENTO Y SEQUIA': 'DESLIZAMIENTOS',
+    'EPIDEMIA': 'PLAGAS DE AFECTACION HUMANA',
+    'ESCASEZ DE COMBUSTIBLE': 'ESCASEZ DE COMBUSTIBLE',
+    'EXPLOSION': 'EXPLOSIONES',
+    'FALLA ESTRUCTURAL': 'COLAPSO ESTRUCTURAL',
+    'FOCOS DE CALOR': 'INCENDIOS FORESTALES',
+    'GRANIZADA': 'GRANIZADAS',
+    'GRANIZADA Y RIADA': 'GRANIZADAS',
+    'GRANIZADA Y VIENTOS': 'GRANIZADAS',
+    'HELADA': 'HELADAS',
+    'HELADA Y GRANIZADA': 'HELADAS',
+    'HELADA Y NEVADA': 'HELADAS',
+    'HELADA Y SEQUIA': 'HELADAS',
+    'HELADAS Y VIENTOS FUERTES': 'HELADAS',
+    'HUNDIMIENTO DE SUELOS': 'HUNDIMIENTO DE SUELOS',
+    'INCENDIO FORESTAL': 'INCENDIOS FORESTALES',
+    'INCENDIO Y SEQUIA': 'INCENDIOS FORESTALES',
+    'INCENDIOS': 'INCENDIOS FORESTALES',
+    'INTENSAS LLUVIAS': 'LLUVIAS INTENSAS',
+    'INTENSAS LLUVIAS Y GRANIZADA': 'LLUVIAS INTENSAS',
+    'INTENSAS LLUVIAS Y VIENTOS HURACANADOS': 'LLUVIAS INTENSAS',
+    'INTENSAS LLUVIAS, DESLIZAMIENTO Y GRANIZADA': 'LLUVIAS INTENSAS',
+    'INUNDACION': 'INUNDACIONES OCASIONALES',
+    'INUNDACION Y DESLIZAMIENTO': 'INUNDACIONES OCASIONALES',
+    'INUNDACION Y GRANIZADA': 'INUNDACIONES OCASIONALES',
+    'INUNDACION Y RIADA': 'INUNDACIONES OCASIONALES',
+    'INUNDACION, RIADA Y DESLIZAMIENTO': 'INUNDACIONES OCASIONALES',
+    'INUNDACION, RIADA Y GRANIZADA': 'INUNDACIONES OCASIONALES',
+    'INUNDACION, RIADA Y HELADA': 'INUNDACIONES OCASIONALES',
+    'LLUVIAS': 'LLUVIAS INTENSAS',
+    'MAZAMORRA': 'MAZAMORRAS',
+    'NEVADA': 'NEVADAS',
+    'OTROS': 'OTRO',
+    'PLAGA': 'PLAGAS AGRICOLAS',
+    'PLAGA AGRICOLA': 'PLAGAS AGRICOLAS',
+    'RIADA': 'RIADAS',
+    'RIADA E INUNDACION': 'RIADAS',
+    'RIADA Y DESLIZAMIENTO': 'RIADAS',
+    'RIADA Y GRANIZADA': 'RIADAS',
+    'RIADA, GRANIZADA Y SEQUIA': 'RIADAS',
+    'RIADA, GRANIZADA Y VIENTOS': 'RIADAS',
+    'SEQUIA': 'SEQUIA METEOROLOGICA',
+    'SEQUIA E INCENDIO': 'SEQUIA METEOROLOGICA',
+    'SEQUIA HIDROLOGICA': 'SEQUIA HIDROLOGICA',
+    'SEQUIA Y HELADA': 'SEQUIA METEOROLOGICA',
+    'SEQUIA Y NEVADA': 'SEQUIA METEOROLOGICA',
+    'SEQUIA, INCENDIOS Y HELADA': 'SEQUIA METEOROLOGICA',
+    'SISMO': 'TERREMOTO/SISMO/TEMBLOR',
+    'TORMENTAS ELECTRICAS': 'TORMENTA ELECTRICA',
+    'TORNADO': 'TORNADOS',
+    'VIENTOS FUERTES': 'VIENTOS FUERTES',
+    '0': 'OTRO',
+}
+
 CODIGOS_DANO = {"A", "D", "SI"}
 
 
@@ -103,8 +171,18 @@ def _es_dano(value) -> bool:
     return _norm(value) in CODIGOS_DANO
 
 
+def _fila_vacia(r) -> bool:
+    for v in r:
+        if v is None:
+            continue
+        if isinstance(v, str) and not v.strip():
+            continue
+        return False
+    return True
+
+
 def _slug(texto: str) -> str:
-    return re.sub(r"\W+", "-", _norm(texto)).strip("-")
+    return re.sub(r"\\W+", "-", _norm(texto)).strip("-")
 
 
 def _fecha_fila(r) -> tuple[date | None, int | None]:
@@ -132,28 +210,63 @@ def _cargar_catalogo_eventos(db: Session) -> dict[str, int]:
 
 def _cargar_municipios(db: Session) -> dict[str, dict]:
     rows = db.execute(text("""
-        SELECT codigo_ine, id, id_provincia, id_departamento
-        FROM shared.municipio
+        SELECT m.codigo_ine, m.id, m.id_provincia, m.id_departamento,
+               m.nombre AS mun_nombre, p.nombre AS prov_nombre, d.nombre AS dep_nombre
+        FROM shared.municipio m
+        LEFT JOIN shared.provincia p ON p.id = m.id_provincia
+        LEFT JOIN shared.departamento d ON d.id = m.id_departamento
     """)).mappings().all()
     return {r["codigo_ine"]: dict(r) for r in rows}
 
 
-def _cargar_homologacion(wb) -> dict[str, str]:
-    if "homologacion" not in wb.sheetnames:
-        raise HTTPException(status_code=400,
-                            detail="El archivo no contiene la hoja 'homologacion'")
-    ws = wb["homologacion"]
-    rows = ws.iter_rows(values_only=True)
-    next(rows, None)  # encabezado
+def _cargar_municipios_por_nombre(db: Session) -> dict[tuple[str, str, str], dict]:
+    rows = db.execute(text("""
+        SELECT m.codigo_ine, m.id, m.id_provincia, m.id_departamento,
+               m.nombre AS mun_nombre, p.nombre AS prov_nombre, d.nombre AS dep_nombre
+        FROM shared.municipio m
+        LEFT JOIN shared.provincia p ON p.id = m.id_provincia
+        LEFT JOIN shared.departamento d ON d.id = m.id_departamento
+    """)).mappings().all()
     out = {}
     for r in rows:
-        if not r or r[0] is None:
-            continue
-        raw = _norm(r[0])
-        cano = _norm(r[1]) if len(r) > 1 else ""
-        if raw:
-            out[raw] = cano
+        key = (_norm(r["dep_nombre"]), _norm(r["prov_nombre"]), _norm(r["mun_nombre"]))
+        out[key] = dict(r)
     return out
+
+
+def _cargar_municipios_por_municipio(db: Session) -> dict[str, dict]:
+    rows = db.execute(text("""
+        SELECT m.codigo_ine, m.id, m.id_provincia, m.id_departamento,
+               m.nombre AS mun_nombre
+        FROM shared.municipio m
+    """)).mappings().all()
+    counts = {}
+    for r in rows:
+        counts.setdefault(_norm(r["mun_nombre"]), []).append(dict(r))
+    out = {}
+    for name, items in counts.items():
+        if len(items) == 1:
+            out[name] = items[0]
+    return out
+
+
+def _cargar_homologacion(wb) -> dict[str, str]:
+    if "homologacion" in wb.sheetnames:
+        ws = wb["homologacion"]
+        rows = ws.iter_rows(values_only=True)
+        next(rows, None)  # encabezado
+        out = {}
+        for r in rows:
+            if not r or r[0] is None:
+                continue
+            raw = _norm(r[0])
+            cano = _norm(r[1]) if len(r) > 1 else ""
+            if raw:
+                out[raw] = cano
+        if out:
+            return out
+    # Fallback para archivos sin hoja "homologacion" (ej. BaseDatosEdanFuente).
+    return dict(HOMOLOGACION_LEGACY)
 
 
 def _secuencias_codigo(db: Session) -> dict[tuple[str, int], int]:
@@ -179,6 +292,7 @@ class _Resultado:
         self.por_motivo: dict[str, int] = {}
         self.secciones: dict[str, int] = {}
         self.detalles: list[dict] = []
+        self.omitidas_detalle: list[dict] = []
 
     def motivo(self, clave: str):
         self.por_motivo[clave] = self.por_motivo.get(clave, 0) + 1
@@ -210,7 +324,7 @@ def _evaluar_fila(r, ctx: dict, n: int) -> dict | None:
     if motivo:
         return {"motivo": motivo}
 
-    # 1. Geografía
+    # 1. Geografía: primero por COD. INE; si falla, por nombres normalizados.
     cod = r[C_COD_INI]
     mun = None
     if isinstance(cod, (int, float)):
@@ -218,16 +332,18 @@ def _evaluar_fila(r, ctx: dict, n: int) -> dict | None:
     elif isinstance(cod, str) and cod.strip().isdigit():
         mun = ctx["municipios"].get(cod.strip().zfill(6))
     if not mun:
+        key = (_norm(r[C_DEP]), _norm(r[C_PROV]), _norm(r[C_MUN]))
+        mun = ctx["municipios_por_nombre"].get(key)
+    if not mun:
+        mun = ctx["municipios_por_municipio"].get(_norm(r[C_MUN]))
+    if not mun:
         return {"motivo": "sin geografía"}
 
-    # 2. Evento (hoja homologacion)
+    # 2. Evento (hoja homologacion). Sin match se importa con id_tipo_evento=NULL
+    # para no descartar la fila (compatibilidad con el histórico).
     raw_ev = _norm(r[C_TIPO_EVENTO])
-    cano = ctx["homologacion"].get(raw_ev)
-    if not cano:
-        return {"motivo": "sin evento homologado"}
-    id_tipo_evento = ctx["catalogo"].get(cano)
-    if id_tipo_evento is None:
-        return {"motivo": f"evento sin catálogo ({cano})"}
+    cano = ctx["homologacion"].get(raw_ev) if raw_ev else None
+    id_tipo_evento = ctx["catalogo"].get(cano) if cano else None
 
     # 3. LUGAR (texto literal del Excel; puede quedar vacío o ser genérico)
     lugar = "" if r[C_LUGAR] is None else str(r[C_LUGAR]).strip()
@@ -465,14 +581,21 @@ def importar_excel(db: Session, ruta: str,
         raise HTTPException(status_code=400, detail="modo debe ser 'importar' o 'simular'")
 
     wb = load_workbook(ruta, read_only=True, data_only=True)
-    if "BDedan" not in wb.sheetnames:
-        raise HTTPException(status_code=400, detail="El archivo no contiene la hoja 'BDedan'")
-    ws = wb["BDedan"]
+    if "BD GENERAL" in wb.sheetnames:
+        sheet_name = "BD GENERAL"
+    elif "BDedan" in wb.sheetnames:
+        sheet_name = "BDedan"
+    else:
+        raise HTTPException(status_code=400,
+                            detail="El archivo no contiene la hoja 'BD GENERAL' ni 'BDedan'")
+    ws = wb[sheet_name]
     rows = ws.iter_rows(values_only=True)
     next(rows, None)  # encabezado
 
     ctx = {
         "municipios": _cargar_municipios(db),
+        "municipios_por_nombre": _cargar_municipios_por_nombre(db),
+        "municipios_por_municipio": _cargar_municipios_por_municipio(db),
         "catalogo": _cargar_catalogo_eventos(db),
         "homologacion": _cargar_homologacion(wb),
         "lugar_no_nominal": LUGAR_NO_NOMINAL,
@@ -498,6 +621,8 @@ def importar_excel(db: Session, ruta: str,
 
     try:
         for n, r in enumerate(rows, 1):
+            if _fila_vacia(r):
+                continue
             res.procesadas += 1
             origen, _ = _origen_fila(r, n)
             try:
@@ -510,6 +635,8 @@ def importar_excel(db: Session, ruta: str,
             if f["motivo"]:
                 res.omitidas += 1
                 res.motivo(f["motivo"])
+                if len(res.omitidas_detalle) < MAX_DETALLES:
+                    res.omitidas_detalle.append({"origen_id": origen, "motivo": f["motivo"]})
                 continue
 
             if modo == "simular":
@@ -524,6 +651,8 @@ def importar_excel(db: Session, ruta: str,
             if existe:
                 res.omitidas += 1
                 res.motivo("ya importado")
+                if len(res.omitidas_detalle) < MAX_DETALLES:
+                    res.omitidas_detalle.append({"origen_id": f["origen"], "motivo": "ya importado"})
                 continue
 
             clave_seq = (f["cod_ine"], f["anio"])
@@ -557,6 +686,18 @@ def importar_excel(db: Session, ruta: str,
                 "origen": f["origen"],
                 "lote": id_importacion,
             }).scalar()
+
+            # Histórico ya aprobado: marcar las 4 aprobaciones como aprobadas.
+            db.execute(text("""
+                UPDATE edan.aprobaciones_edan
+                SET estado = 'aprobado',
+                    observacion = 'Importado desde histórico Excel',
+                    fecha_aprobacion = COALESCE(:fecha, CURRENT_DATE),
+                    fecha_ultima_accion = CURRENT_TIMESTAMP,
+                    id_usuario_ultima_accion = NULL,
+                    id_usuario_aprobacion = NULL
+                WHERE id_edan = :id
+            """), {"id": cab, "fecha": f["fecha_evento"]})
 
             id_localidad = db.execute(text(f"""
                 INSERT INTO edan.edan_localidades
@@ -657,4 +798,5 @@ def importar_excel(db: Session, ruta: str,
         "por_motivo": res.por_motivo,
         "secciones_insertadas": res.secciones,
         "detalles": res.detalles[:20],
+        "omitidas_detalle": res.omitidas_detalle[:MAX_DETALLES],
     }

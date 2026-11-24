@@ -149,7 +149,7 @@ erDiagram
     aprobaciones_edan {
         bigint id_aprobacion PK
         bigint id_edan FK
-        varchar nivel "ugr|alcalde|dgr|videcid"
+        varchar nivel "ugr|videci|alcalde|dgr"
         varchar estado "pendiente|aprobado|observado|espera_correccion"
     }
     fotografias {
@@ -411,7 +411,7 @@ Todas cuelgan de `edan_localidades` por `id_edan_localidad` con **ON DELETE CASC
 |---|---|---|---|---|
 | `id_aprobacion` | bigint | NN | sequence | **PK** |
 | `id_edan` | bigint | NN | | **FK** → `edan.edan` (**CASCADE**) |
-| `nivel` | varchar(20) | NN | | **UQ (id_edan, nivel)** · **CHK** ∈ `ugr`, `alcalde`, `dgr`, `videcid` |
+  | `nivel` | varchar(20) | NN | | **UQ (id_edan, nivel)** · **CHK** ∈ `ugr`, `videci`, `alcalde`, `dgr` |
 | `estado` | varchar(20) | NN | `'pendiente'` | **CHK** ∈ `pendiente`, `aprobado`, `observado`, `espera_correccion` |
 | `observacion` | text | S | | texto del devuelto |
 | `id_usuario_ultima_accion` | integer | S | | **FK** → `usuarios.usuario` (NO ACTION) |
@@ -485,7 +485,7 @@ CREATE OR REPLACE FUNCTION edan.fn_crear_aprobaciones_edan() RETURNS trigger AS 
 BEGIN
     INSERT INTO edan.aprobaciones_edan (id_edan, nivel, estado)
     SELECT NEW.id_edan, v.nivel, 'pendiente'
-    FROM (VALUES ('ugr'), ('alcalde'), ('dgr'), ('videcid')) AS v(nivel)
+    FROM (VALUES ('ugr'), ('videci'), ('alcalde'), ('dgr')) AS v(nivel)
     ON CONFLICT (id_edan, nivel) DO NOTHING;
     RETURN NEW;
 END; $$ LANGUAGE plpgsql;
@@ -884,7 +884,7 @@ Bearer token validado por `get_current_user` (`api/dependencies.py`), que consul
 | PUT | `/edan/{id}/aprobacion/ugr` | aprobar o devolver UGR |
 | PUT | `/edan/{id}/aprobacion/alcalde` | aprobar o devolver Alcalde |
 | PUT | `/edan/{id}/aprobacion/dgr` | aprobar o devolver DGR |
-| PUT | `/edan/{id}/aprobacion/videcid` | aprobar o devolver VIDECID |
+  | PUT | `/edan/{id}/aprobacion/videci` | aprobar o devolver VIDECI |
 
 **Localidades — cabecera y consultas (15)**
 
@@ -993,7 +993,7 @@ flowchart TD
     F --> C
     G --> H["POST /edan/consolidar o /consolidar/auto<br/>Requiere: estado=3, id_edan IS NULL,<br/>mismo municipio + tipo de evento"]
     H --> I["INSERT edan.edan (trigger crea 4 aprobaciones)<br/>codigo_edan = municipio/año/secuencia<br/>totales = SUMA de localidades"]
-    I --> J["Cadena de aprobaciones<br/>ugr → alcalde → dgr → videcid"]
+    I --> J["Cadena de aprobaciones<br/>ugr → videci → alcalde → dgr"]
     J -->|4 aprobados| K["edan.id_estado = 3 Aprobado"]
     J -->|alguno observado| L["edan.id_estado = 4 Observado"]
     J -->|en curso| M["edan.id_estado = 1 Pendiente aprobaciones"]
@@ -1018,7 +1018,7 @@ flowchart TD
 
 ### 11.4 Cadena de aprobaciones del EDAN (motor de 4 niveles)
 
-- **Niveles fijos:** `ugr → alcalde → dgr → videcid` (`NIVELES_APROBACION`, `api/edan/service.py:895`).
+- **Niveles fijos:** `ugr → videci → alcalde → dgr` (`NIVELES_APROBACION`, `api/edan/service.py:895`).
 - **Estados por nivel:** `pendiente`, `aprobado`, `observado`, `espera_correccion` (CHECK en BD).
 - **Regla 1 — aprobar** (`PUT /edan/{id}/aprobacion/{nivel}`): exige que el nivel anterior esté `aprobado`. Si el nivel venía `observado`, el siguiente baja de `espera_correccion` a `pendiente` y se limpia la devolución.
 - **Regla 2 — devolver:** solo desde el segundo nivel hacia atrás; el nivel anterior pasa a `observado` (con observación) y el que devuelve pasa a `espera_correccion`. No se puede devolver desde `ugr`.

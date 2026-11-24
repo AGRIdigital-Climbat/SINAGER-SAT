@@ -1,10 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
+import os
+import shutil
+import tempfile
 from sqlalchemy.orm import Session
 from ..dependencies import get_current_user
 from ..database import get_db
 from ..response import SuccessResponse, MessageResponse
 from ..pagination import paginar_lista
 from . import service
+from . import service_importar
 from .schemas import (
     EdanUpdateV2, LocalidadEstadoUpdate,
     ResumenReporteResponse, ReporteGeografiaResponse, ReporteAgriculturaResponse,
@@ -343,3 +347,34 @@ def cambiar_estado_localidad_endpoint(id_localidad: int, data: LocalidadEstadoUp
         raise HTTPException(status_code=404, detail="Localidad no encontrada")
     return SuccessResponse(message="Estado de localidad actualizado correctamente", data=result)
 
+
+
+@router.post("/importar-excel", tags=[TAG_EDAN],
+            summary="Importar histórico legacy desde Excel (BD GENERAL)",
+            description="Recibe un .xlsx con hoja 'BD GENERAL' (o 'BDedan') y carga cada fila "
+                        "compatible como un EDAN consolidado + una localidad. "
+                        "modo=simular solo cuenta; modo=importar escribe en BD.")
+async def importar_excel_endpoint(
+    archivo: UploadFile = File(..., description="Archivo .xlsx con la hoja 'BD GENERAL'"),
+    modo: str = Query("simular", description="simular | importar"),
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    if not archivo.filename or not archivo.filename.lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="El archivo debe ser .xlsx")
+    if modo not in ("simular", "importar"):
+        raise HTTPException(status_code=400, detail="modo debe ser 'simular' o 'importar'")
+
+    fd, ruta = tempfile.mkstemp(suffix=".xlsx")
+    os.close(fd)
+    try:
+        with open(ruta, "wb") as f:
+            shutil.copyfileobj(archivo.file, f)
+        res = service_importar.importar_excel(
+            db, ruta, solo_compatibles=True, modo=modo, id_usuario=user["id_usuario"])
+    finally:
+        try:
+            os.remove(ruta)
+        except OSError:
+            pass
+    return SuccessResponse(message="Importación procesada", data=res)

@@ -820,10 +820,10 @@ class RolAprobadorResponse(BaseModel):
 
 
 class NivelAprobacionEdan(BaseModel):
-    nivel: Literal["ugr", "alcalde", "dgr", "videcid"]
+    nivel: Literal["ugr", "videci", "alcalde", "dgr"]
     estado: Literal["pendiente", "aprobado", "observado", "espera_correccion"]
     observacion: str | None = None
-    rol_aprobador: RolAprobadorResponse | None = None
+    rol_aprobador: list[RolAprobadorResponse] | None = None
     # Quién aprobó y cuándo. Se conserva aunque el nivel luego sea devuelto.
     id_usuario_aprobacion: int | None = None
     usuario_aprobacion: UsuarioAprobacionResponse | None = None

@@ -1994,8 +1994,8 @@ def graficas_edan(db: Session, f: dict, opts: dict | None = None) -> dict:
                   for e in estados}
     COLOR_APROB = {"aprobado": "#10B981", "pendiente": "#F59E00",
                    "observado": "#EF4444", "espera_correccion": "#8B5CF6"}
-    COLOR_NIVEL = {"ugr": "#0072B2", "alcalde": "#E69F00",
-                   "dgr": "#009E73", "videcid": "#CC79A7"}
+    COLOR_NIVEL = {"ugr": "#0072B2", "videci": "#CC79A7", "alcalde": "#E69F00",
+                   "dgr": "#009E73"}
 
     # ---------------------------------------------------------------- estados
     add(_esp("estado_edan", "EDAN por estado", "edan", "donut", grupo="estados",
@@ -2242,13 +2242,13 @@ def graficas_edan(db: Session, f: dict, opts: dict | None = None) -> dict:
     add(_esp("aprobaciones_por_nivel", "Aprobaciones por nivel de validación",
              "registros", "barras", grupo="aprobaciones", fuente="aprobacion",
              color_map=COLOR_NIVEL, orden="sql",
-             orden_labels=["ugr", "alcalde", "dgr", "videcid"], eje_x="Nivel"),
+              orden_labels=["ugr", "videci", "alcalde", "dgr"], eje_x="Nivel"),
         f"""SELECT COALESCE(a.nivel, 'sin_nivel') AS label, COUNT(*) AS value
             FROM edan.aprobaciones_edan a JOIN edan.edan e ON e.id_edan = a.id_edan
             WHERE {W} GROUP BY a.nivel ORDER BY value DESC""")
 
     if aprob_rows:
-        niveles = [n for n in ("ugr", "alcalde", "dgr", "videcid")
+        niveles = [n for n in ("ugr", "videci", "alcalde", "dgr")
                    if any(r["nivel"] == n for r in aprob_rows)]
         ests = [e for e in ("aprobado", "pendiente", "observado", "espera_correccion")
                 if any(r["estado"] == e for r in aprob_rows)]

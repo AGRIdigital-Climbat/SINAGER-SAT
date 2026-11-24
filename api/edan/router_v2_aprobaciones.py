@@ -43,7 +43,7 @@ def _ejecutar_aprobacion(db, id, nivel, data, por, _user):
             response_model=DataItemResponse[AprobacionesEdanResponse],
             summary="Obtener aprobaciones del EDAN",
             description="Vista informativa del estado actual de la cadena de aprobaciones\n"
-                        "(ugr, alcalde, dgr, videcid) + el `estado_global` derivado.\n"
+                        "(ugr, videci, alcalde, dgr) + el `estado_global` derivado.\n"
                         "\n"
                         "Cada nivel incluye `estado` y `observacion` (motivo del rechazo),\n"
                         "`rol_aprobador` (a qué rol le corresponde este nivel, dato\n"
@@ -91,11 +91,11 @@ def set_aprobacion_dgr(id: int, data: AprobacionEdan, db: Session = Depends(get_
     return SuccessResponse(message="Aprobación departamental actualizada", data=result)
 
 
-@router.put("/{id}/aprobacion/videcid",
+@router.put("/{id}/aprobacion/videci",
             tags=[TAG_APROB],
             response_model=DataItemResponse[AprobacionesEdanResponse],
-            summary="Aprobar o devolver VIDECID",
+            summary="Aprobar o devolver VIDECI",
             description=DESC_PUT_APROBACION)
-def set_aprobacion_videcid(id: int, data: AprobacionEdan, db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    result = _ejecutar_aprobacion(db, id, "videcid", data, _user.get("id_usuario"), _user)
-    return SuccessResponse(message="Aprobación videcid actualizada", data=result)
+def set_aprobacion_videci(id: int, data: AprobacionEdan, db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    result = _ejecutar_aprobacion(db, id, "videci", data, _user.get("id_usuario"), _user)
+    return SuccessResponse(message="Aprobación videci actualizada", data=result)

@@ -931,14 +931,15 @@ def get_edan_completo(db: Session, id: int, modo: str = "detallado"):
     return edan
 
 
-NIVELES_APROBACION = ["ugr", "alcalde", "dgr", "videcid"]
+NIVELES_APROBACION = ["ugr", "videci", "alcalde", "dgr"]
 
 # Rol al que corresponde cada nivel de la cadena. Es INFORMATIVO: la API lo
 # publica para que el frontend sepa a quién le toca, pero NO restringe — sigue
 # permitiendo aprobar cualquier nivel, igual que desde v2.17.3. No se presupone
 # ningún "dueño" del nivel porque en una comunidad el UGR o el alcalde pueden
 # cambiar; por eso no se lee edan.edan.id_usuario_ugr / id_usuario_alcalde.
-ROL_APROBADOR = {"ugr": 6, "alcalde": 8, "dgr": 5, "videcid": 9}
+# 'videci' queda para superadmin/admin (roles 1 y 2).
+ROL_APROBADOR = {"ugr": [6], "videci": [1, 2], "alcalde": [8], "dgr": [5]}
 
 # El motor de aprobaciones es el UNICO que escribe edan.edan.id_estado. Estos
 # son los ids de edan.estado_edan que puede producir; el 2 "Rechazado" no
@@ -950,12 +951,14 @@ ESTADO_EDAN_OBSERVADO = 4
 
 
 def _get_roles_aprobador(db: Session) -> dict:
-    """usuarios.rol de los 4 roles de la cadena (1 sola consulta por lectura)."""
+    """usuarios.rol de los roles de la cadena (1 sola consulta por lectura)."""
+    ids = {rid for v in ROL_APROBADOR.values()
+           for rid in (v if isinstance(v, (list, tuple)) else [v])}
     rows = _rows(db, """
         SELECT id_rol, nombre, descripcion
         FROM usuarios.rol
         WHERE id_rol = ANY(:ids)
-    """, {"ids": list(set(ROL_APROBADOR.values()))})
+    """, {"ids": list(ids)})
     return {r["id_rol"]: {"id_rol": r["id_rol"], "nombre": r["nombre"],
                           "descripcion": r["descripcion"]} for r in rows}
 
@@ -967,11 +970,14 @@ def _build_nivel_aprobacion(row, roles: dict) -> dict:
     nivel = d.pop("nivel")
     ap = d.pop("ap_id")
     dv = d.pop("dv_id")
+    rol_ids = ROL_APROBADOR.get(nivel)
+    if not isinstance(rol_ids, (list, tuple)):
+        rol_ids = [rol_ids] if rol_ids is not None else []
     return {
         "nivel": nivel,
         "estado": d["estado"],
         "observacion": d["observacion"],
-        "rol_aprobador": roles.get(ROL_APROBADOR.get(nivel)),
+        "rol_aprobador": [roles.get(rid) for rid in rol_ids if roles.get(rid)],
         "id_usuario_aprobacion": ap,
         "usuario_aprobacion": {
             "id_usuario": ap,
@@ -1020,8 +1026,8 @@ def _get_niveles_aprobacion(db: Session, id_edan: int) -> dict:
         LEFT JOIN usuarios.usuario ap ON ap.id_usuario = a.id_usuario_aprobacion
         LEFT JOIN usuarios.usuario dv ON dv.id_usuario = a.id_usuario_devolucion
         WHERE a.id_edan = :id
-        ORDER BY CASE a.nivel WHEN 'ugr' THEN 1 WHEN 'alcalde' THEN 2
-                              WHEN 'dgr' THEN 3 WHEN 'videcid' THEN 4 END
+        ORDER BY CASE a.nivel WHEN 'ugr' THEN 1 WHEN 'videci' THEN 2
+                              WHEN 'alcalde' THEN 3 WHEN 'dgr' THEN 4 END
     """, {"id": id_edan})
     roles = _get_roles_aprobador(db)
     return {r["nivel"]: _build_nivel_aprobacion(r, roles) for r in rows}
@@ -1039,7 +1045,7 @@ def _asegurar_aprobaciones(db: Session, id_edan: int) -> None:
     db.execute(text("""
         INSERT INTO edan.aprobaciones_edan (id_edan, nivel, estado)
         SELECT :id, v.nivel, 'pendiente'
-        FROM (VALUES ('ugr'), ('alcalde'), ('dgr'), ('videcid')) AS v(nivel)
+        FROM (VALUES ('ugr'), ('videci'), ('alcalde'), ('dgr')) AS v(nivel)
         ON CONFLICT (id_edan, nivel) DO NOTHING
     """), {"id": id_edan})
 
