@@ -61,7 +61,7 @@ búsquedas/ingesta, en lugar de acumular errores.
 
 | Componente | Detalle |
 |---|---|
-| Worker (`:8001`) | `GET /health` → `{status, modelo, dimension, cache_dir}`; `POST /v1/embeddings` (OpenAI-compatible: `model`, `input`, `dimensions`), exige `Authorization: Bearer $EMBEDDINGS_LOCAL_TOKEN` (401 si falta/mal); `503` si el modelo aún no cargó; rechaza modelo distinto al servido (400). 2 workers uvicorn. |
+| Worker (`:8001`) | `GET /health` → `{status, modelo, dimension, cache_dir}`; `POST /v1/embeddings` (OpenAI-compatible: `model`, `input`, `dimensions`), exige `Authorization: Bearer $EMBEDDINGS_LOCAL_TOKEN` (401 si falta/mal); `503` si el modelo aún no cargó; rechaza modelo distinto al servido (400). 1 worker uvicorn (decisión operativa por memoria). |
 | API (`:8000`) | Sin cambios de contrato. Usa el worker vía `api/motor_ia/core/embeddings.py` (`EMBEDDINGS_MODE=external`). Rutas afectadas funcionalmente: `GET/POST /api/v2/motor-ia/busqueda`, `POST /api/v2/motor-ia/documentos` (indexa chunks con embeddings), `POST /api/v2/motor-ia/chat` (RAG), `GET /api/v2/motor-ia/health`. |
 
 ## 6. Replicación (servidor limpio o servidor con worker caído)
@@ -96,7 +96,7 @@ systemctl enable --now motoria-embeddings.service
 
 > Alternativa sin systemd (dev): correr el worker a mano —
 > `EMBEDDINGS_LOCAL_CACHE_DIR=$HOME/.cache/motoria-embeddings HF_HUB_OFFLINE=1 \
->  venv/bin/uvicorn services.motoria_embeddings.main:app --host 127.0.0.1 --port 8001 --workers 2`
+>  venv/bin/uvicorn services.motoria_embeddings.main:app --host 127.0.0.1 --port 8001 --workers 1`
 
 ## 7. Verificación
 
