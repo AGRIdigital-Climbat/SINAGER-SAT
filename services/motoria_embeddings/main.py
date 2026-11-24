@@ -1,5 +1,12 @@
 import os
+import time
 
+# CPU por proceso de embeddings. En producción lo fija sizing.conf vía
+# EMBEDDINGS_TORCH_THREADS; se aplica ANTES de importar onnxruntime.
+try:
+    _THREADS = max(1, int(os.getenv("EMBEDDINGS_TORCH_THREADS", "1") or 1))
+except (TypeError, ValueError):
+    _THREADS = 1
 for _var in (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
@@ -7,7 +14,7 @@ for _var in (
     "NUMEXPR_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
 ):
-    os.environ.setdefault(_var, "1")
+    os.environ.setdefault(_var, str(_THREADS))
 
 from typing import List, Optional, Union
 
@@ -36,6 +43,7 @@ MAX_BATCH = max(1, int(os.getenv("EMBEDDINGS_LOCAL_MAX_BATCH", "128") or 128))
 # de servicio para que el modelo quede versionado en el servidor.
 CACHE_DIR = (
     os.getenv("EMBEDDINGS_LOCAL_CACHE_DIR")
+    or os.getenv("FASTEMBED_CACHE_PATH")
     or os.path.join(os.path.expanduser("~"), ".cache", "motoria-embeddings")
 ).strip()
 
@@ -95,6 +103,22 @@ def cargar_modelo():
         os.environ["HF_HUB_OFFLINE"] = "0"
         _model = TextEmbedding(model_name=MODEL_NAME, cache_dir=CACHE_DIR)
     print("Modelo de embeddings local cargado.", flush=True)
+
+    # Calentamiento: la primera inferencia de ONNX cuesta 2-4 s (compile/
+    # asignación de arenas). Se hace aquí para que el primer cliente real
+    # no pague ese coste.
+    try:
+        t0 = time.perf_counter()
+        vector = list(_model.embed(["calentamiento de arranque"]))
+        dims = len(vector[0]) if vector else 0
+        aviso = "" if dims == DIMENSION else f" (¡esperadas {DIMENSION}D!)"
+        print(
+            f"Calentamiento completo en {time.perf_counter() - t0:.2f}s: "
+            f"{dims}D{aviso}",
+            flush=True,
+        )
+    except Exception as exc:  # no impide arrancar el servicio
+        print(f"[warn] Calentamiento de embeddings falló: {exc}", flush=True)
 
 
 @app.get("/health")

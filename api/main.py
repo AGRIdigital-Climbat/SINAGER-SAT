@@ -118,7 +118,7 @@ app = FastAPI(
     version="1.4.0",
     docs_url=None,
     redoc_url=None,
-    generate_unique_id=lambda route: f"{next(iter(route.methods))}-{route.path}",
+    generate_unique_id_function=lambda route: f"{next(iter(route.methods))}-{route.path}",
 )
 
 app.add_middleware(
