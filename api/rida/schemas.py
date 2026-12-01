@@ -13,13 +13,6 @@ class CatTipoAlbergueResponse(BaseModel):
     nombre: str
 
 
-class CatEstadoFormularioResponse(BaseModel):
-    id_estado_formulario: int
-    codigo: str
-    nombre: str
-    descripcion: str | None = None
-    orden: int | None = None
-    activo: bool | None = True
 
 
 class CatParentescoResponse(BaseModel):
@@ -180,12 +173,10 @@ class FamiliaResponse(BaseModel):
 class FormularioRidaCreate(BaseModel):
     id_edan_localidad: int = Field(..., description="FK a edan.edan_localidades (UNIQUE: un formulario por localidad). Habilitacion online obligatoria; ancla offline.")
     id_edan: int | None = Field(None, description="FK a edan.edan aprobado (estado 3 ó 5). Si falta se usa el del EDAN de la localidad")
-    id_estado: int | None = Field(1, description="FK a rida.cat_estado_formulario (default: PENDIENTE=1)")
 
 
 class FormularioRidaUpdate(BaseModel):
     id_edan: int | None = None
-    id_estado: int | None = None
 
 
 class FormularioRidaResponse(BaseModel):
@@ -193,7 +184,6 @@ class FormularioRidaResponse(BaseModel):
     id_edan_localidad: int | None = Field(None, description="FK a edan.edan_localidades (rastreo del empadronamiento)")
     id_edan: int | None = None
     id_usuario: int | None = None
-    id_estado: int | None = None
     id_evento_rida: int | None = None
     localidad_nombre: str | None = None
     id_tipo_localidad: int | None = Field(None, description="FK a edan.tipo_localidad")
@@ -204,8 +194,6 @@ class FormularioRidaResponse(BaseModel):
     departamento_nombre: str | None = None
     codigo_edan: str | None = None
     edan_id_estado: int | None = None
-    estado_codigo: str | None = None
-    estado_nombre: str | None = None
     n_familias: int | None = None
     n_integrantes: int | None = None
     n_necesidades: int | None = None
@@ -248,7 +236,6 @@ class LocalidadEventoResponse(BaseModel):
     id_edan_localidad: int | None = None
     id_edan: int | None = None
     id_usuario: int | None = None
-    id_estado: int | None = None
     id_evento_rida: int | None = None
     localidad: str | None = None
     id_tipo_localidad: int | None = Field(None, description="FK a edan.tipo_localidad (rastreo)")
@@ -257,8 +244,6 @@ class LocalidadEventoResponse(BaseModel):
     id_municipio: int | None = None
     departamento_nombre: str | None = None
     municipio_nombre: str | None = None
-    estado_codigo: str | None = None
-    estado_nombre: str | None = None
     n_familias: int | None = None
     n_integrantes: int | None = None
     n_necesidades: int | None = None

@@ -77,15 +77,10 @@ def crear_solicitud(db: Session, id_evento_rida: int, id_modalidad: int, id_usua
     result = db.execute(text(query), params).fetchone()
     db.commit()
     id_solicitud = result[0]
-    # v2.60.0: el motor arranca al crear (no hay BORRADOR ni accion enviar).
-    # Ayuda Humanitaria devuelve cadena vacia: su motor se inicia aparte con
-    # POST /ayuda-humanitaria/expedientes/{id}/iniciar.
-    cadena = asegurar_aprobaciones(db, id_solicitud, id_modalidad)
-    if cadena:
-        _registrar_paso(db, id_solicitud, 1,
-                        f"Motor de aprobaciones iniciado ({ETIQUETA_NIVEL[cadena[0]]} pendiente)",
-                        "INICIAR_APROBACION", "ENVIADA", None, id_usuario)
-        db.commit()
+    # v2.70.0: el motor de aprobacion es externo y se inicia con
+    # POST /{motor}/expedientes/{id}/iniciar. Aqui solo se crea el expediente.
+    _registrar_paso(db, id_solicitud, 1, "Solicitud creada", "CREAR_SOLICITUD", "ENVIADA", None, id_usuario)
+    db.commit()
     return id_solicitud
 
 
@@ -143,7 +138,7 @@ def listar_solicitudes(db: Session, filtros: dict, skip: int, limit: int, user_s
                            'nivel', a.nivel, 'estado', a.estado,
                            'observacion', a.observacion,
                            'por', a.por, 'fecha', a.fecha)), '[]'::json)
-                FROM rida.aprobaciones_solicitud a
+                FROM rida.workflow_aprobacion a
                 WHERE a.id_solicitud = s.id_solicitud) AS aprobaciones
         FROM rida.solicitud s
         JOIN rida.cat_modalidad cm ON cm.id_modalidad = s.id_modalidad
@@ -160,7 +155,7 @@ def listar_solicitudes(db: Session, filtros: dict, skip: int, limit: int, user_s
     params["offset"] = skip
     filas = _rows(db, query, params)
     for fila in filas:
-        _enriquecer_aprobaciones(fila)
+        _enriquecer_aprobaciones(db, fila)
     return filas, total
 
 
@@ -175,7 +170,7 @@ def obtener_solicitud(db: Session, id_solicitud: int) -> dict | None:
                            'nivel', a.nivel, 'estado', a.estado,
                            'observacion', a.observacion,
                            'por', a.por, 'fecha', a.fecha)), '[]'::json)
-                FROM rida.aprobaciones_solicitud a
+                FROM rida.workflow_aprobacion a
                 WHERE a.id_solicitud = s.id_solicitud) AS aprobaciones
         FROM rida.solicitud s
         JOIN rida.cat_modalidad cm ON cm.id_modalidad = s.id_modalidad
@@ -186,7 +181,7 @@ def obtener_solicitud(db: Session, id_solicitud: int) -> dict | None:
         LEFT JOIN shared.departamento d ON d.id = s.id_departamento
         WHERE s.id_solicitud = :id_solicitud
     """
-    return _enriquecer_aprobaciones(_row(db, query, {"id_solicitud": id_solicitud}))
+    return _enriquecer_aprobaciones(db, _row(db, query, {"id_solicitud": id_solicitud}))
 
 
 def actualizar_solicitud(db: Session, id_solicitud: int, data: dict) -> bool:
@@ -213,7 +208,7 @@ def eliminar_solicitud(db: Session, id_solicitud: int) -> bool:
     # v2.60.0: la solicitud nace en ENVIADA con el motor iniciado; solo se puede
     # borrar mientras ningun nivel haya sido aprobado.
     aprobadas = _row(db, """
-        SELECT COUNT(*) AS c FROM rida.aprobaciones_solicitud
+        SELECT COUNT(*) AS c FROM rida.workflow_aprobacion
         WHERE id_solicitud = :id AND estado = 'aprobado'
     """, {"id": id_solicitud})
     if aprobadas and aprobadas["c"] > 0:
@@ -297,6 +292,13 @@ def subir_documento(db: Session, id_solicitud: int, id_requisito: int, id_usuari
     sd_params = {"id_solicitud": id_solicitud, "id_requisito": id_requisito, "id_documento": id_documento, 
                  "id_usuario_subio": id_usuario, "observaciones": observaciones}
     id_sd = db.execute(text(sd_query), sd_params).fetchone()[0]
+    from ...motor_aprobacion import service as _ms
+    motor = _ms.motor_code_por_modalidad(solicitud["id_modalidad"])
+    registrar_evento(db, id_solicitud, motor=motor, accion="SUBIR_DOCUMENTO",
+                     estado_resultante=solicitud["etapa"], id_usuario=id_usuario,
+                     tipo_evento="DOCUMENTO_SUBIDO", paso_nombre="Documento",
+                     metadata={"id_documento": id_documento, "id_requisito": id_requisito,
+                               "nombre_documento": nombre_documento})
     db.commit()
     return id_sd
 
@@ -329,7 +331,17 @@ def listar_documentos(db: Session, id_solicitud: int,
 
 
 def eliminar_documento(db: Session, id_solicitud_documento: int, path_archivo: str | None) -> bool:
+    doc = _row(db, "SELECT id_solicitud, id_documento, id_requisito FROM rida.solicitud_documento WHERE id_solicitud_documento = :id", {"id": id_solicitud_documento})
     db.execute(text("DELETE FROM rida.solicitud_documento WHERE id_solicitud_documento = :id"), {"id": id_solicitud_documento})
+    if doc:
+        sol = _row(db, "SELECT id_modalidad, etapa FROM rida.solicitud WHERE id_solicitud = :id", {"id": doc["id_solicitud"]})
+        from ...motor_aprobacion import service as _ms
+        motor = _ms.motor_code_por_modalidad(sol["id_modalidad"]) if sol else None
+        registrar_evento(db, doc["id_solicitud"], motor=motor, accion="ELIMINAR_DOCUMENTO",
+                         estado_resultante=sol["etapa"] if sol else None,
+                         id_usuario=None, tipo_evento="DOCUMENTO_ELIMINADO",
+                         paso_nombre="Documento",
+                         metadata={"id_documento": doc["id_documento"], "id_requisito": doc["id_requisito"]})
     db.commit()
     return True
 
@@ -478,29 +490,65 @@ def listar_bitacora(db: Session, id_solicitud: int,
 
     page, page_params = pagina_limit_offset(limit, skip, todos)
     query = f"""
-        SELECT id_bitacora, id_solicitud, paso_orden, paso_nombre, accion, estado_resultante,
-               observaciones, id_usuario, fecha
-        FROM rida.bitacora
-        WHERE id_solicitud = :id_solicitud
-        ORDER BY paso_orden, fecha
+        SELECT b.id_bitacora, b.id_solicitud, b.paso_orden, b.paso_nombre, b.accion,
+               b.estado_resultante, b.observaciones, b.id_usuario, b.fecha,
+               b.motor, b.id_workflow, b.nivel, b.tipo_evento, b.metadata,
+               u.nombre AS usuario_nombre, r.nombre AS usuario_rol_nombre
+        FROM rida.bitacora b
+        LEFT JOIN usuarios.usuario u ON u.id_usuario = b.id_usuario
+        LEFT JOIN usuarios.rol r ON r.id_rol = u.id_rol
+        WHERE b.id_solicitud = :id_solicitud
+        ORDER BY b.fecha, b.id_bitacora
         {page}
     """
     return _rows(db, query, {"id_solicitud": id_solicitud, **page_params}), total
 
 
 def _registrar_paso(db: Session, id_solicitud: int, paso_orden: int, paso_nombre: str,
-                    accion: str, estado_resultante: str, observaciones: str | None, id_usuario: int) -> None:
+                    accion: str, estado_resultante: str, observaciones: str | None, id_usuario: int | None = None,
+                    motor: str | None = None, nivel: str | None = None,
+                    tipo_evento: str | None = None, metadata: dict | None = None) -> None:
+    id_workflow = None
+    if motor:
+        wf = _row(db, "SELECT id_workflow FROM rida.workflow_definicion WHERE codigo = :c", {"c": motor})
+        id_workflow = wf["id_workflow"] if wf else None
     query = """
         INSERT INTO rida.bitacora (id_solicitud, paso_orden, paso_nombre, accion, estado_resultante,
-                                   observaciones, id_usuario, fecha)
+                                   observaciones, id_usuario, fecha, motor, id_workflow, nivel,
+                                   tipo_evento, metadata)
         VALUES (:id_solicitud, :paso_orden, :paso_nombre, :accion, :estado_resultante,
-                :observaciones, :id_usuario, NOW())
+                :observaciones, :id_usuario, NOW(), :motor, :id_workflow, :nivel,
+                :tipo_evento, CAST(:metadata AS jsonb))
     """
     db.execute(text(query), {
         "id_solicitud": id_solicitud, "paso_orden": paso_orden, "paso_nombre": paso_nombre,
         "accion": accion, "estado_resultante": estado_resultante,
-        "observaciones": observaciones, "id_usuario": id_usuario
+        "observaciones": observaciones, "id_usuario": id_usuario,
+        "motor": motor, "id_workflow": id_workflow, "nivel": nivel,
+        "tipo_evento": tipo_evento or accion,
+        "metadata": __import__("json").dumps(metadata or {}),
     })
+
+
+def registrar_evento(db: Session, id_solicitud: int, *, motor: str | None = None,
+                    nivel: str | None = None, accion: str, estado_resultante: str | None = None,
+                    observaciones: str | None = None, id_usuario: int | None = None,
+                    paso_orden: int | None = None, tipo_evento: str | None = None,
+                    metadata: dict | None = None, paso_nombre: str | None = None) -> None:
+    """Evento unificado de bitacora para bandeja/seguimiento de procesos."""
+    if paso_orden is None:
+        if motor and nivel:
+            row = _row(db, """SELECT orden FROM rida.workflow_nivel wn
+                              JOIN rida.workflow_definicion wd ON wd.id_workflow = wn.id_workflow
+                              WHERE wd.codigo = :m AND wn.nivel = :n""", {"m": motor, "n": nivel})
+            paso_orden = row["orden"] if row else None
+        else:
+            paso_orden = None
+    _registrar_paso(
+        db, id_solicitud, paso_orden, paso_nombre or (nivel or motor or "PROCESO"),
+        accion, estado_resultante or "", observaciones, id_usuario,
+        motor=motor, nivel=nivel, tipo_evento=tipo_evento, metadata=metadata,
+    )
 
 
 def _transicionar(db: Session, id_solicitud: int, nueva_etapa: str, accion: str,
@@ -695,10 +743,10 @@ def subir_documento_v2(db: Session, id_solicitud: int, id_requisito: int, id_usu
                {"id_solicitud": id_solicitud, "id_requisito": id_requisito})
     
     doc_query = """
-        INSERT INTO repositorio.documentos (id_edan, id_tipo_documento, nombre_original, path_archivo, tamano_bytes, hash_sha256,
+        INSERT INTO repositorio.documentos (origen, id_edan, id_tipo_documento, nombre_original, path_archivo, tamano_bytes, hash_sha256,
                                            id_usuario_subio, id_municipio, fecha_documento, nombre_documento, observaciones,
                                            id_evento_rida, id_departamento, id_provincia)
-        VALUES (:id_edan, :id_tipo_documento, :nombre_original, :path_archivo, :tamano_bytes, :hash_sha256,
+        VALUES ('RIDA', :id_edan, :id_tipo_documento, :nombre_original, :path_archivo, :tamano_bytes, :hash_sha256,
                 :id_usuario_subio, :id_municipio, :fecha_documento, :nombre_documento, :observaciones,
                 :id_evento_rida, :id_departamento, NULL)
         RETURNING id_documento
@@ -720,6 +768,13 @@ def subir_documento_v2(db: Session, id_solicitud: int, id_requisito: int, id_usu
     sd_params = {"id_solicitud": id_solicitud, "id_requisito": id_requisito, "id_documento": id_documento,
                  "id_usuario_subio": id_usuario, "observaciones": observaciones}
     id_sd = db.execute(text(sd_query), sd_params).fetchone()[0]
+    from ...motor_aprobacion import service as _ms
+    motor = _ms.motor_code_por_modalidad(solicitud["id_modalidad"])
+    registrar_evento(db, id_solicitud, motor=motor, accion="SUBIR_DOCUMENTO",
+                     estado_resultante=solicitud["etapa"], id_usuario=id_usuario,
+                     tipo_evento="DOCUMENTO_SUBIDO", paso_nombre="Documento",
+                     metadata={"id_documento": id_documento, "id_requisito": id_requisito,
+                               "nombre_documento": nombre_documento})
     db.commit()
     return id_sd
 
@@ -839,25 +894,48 @@ def _primer_nivel_no_aprobado(niveles: dict, cadena: list[str]) -> str | None:
     return None
 
 
-def _enriquecer_aprobaciones(row: dict | None) -> dict | None:
+def _enriquecer_aprobaciones(db: Session, row: dict | None) -> dict | None:
     """Deriva el listado `aprobaciones` y `estado_global` para bandeja/detalle.
 
-    El json_agg del SELECT trae las filas de la maquina en orden arbitrario: se
-    reordena por el orden semantico de la cadena y se calcula el estado_global
-    con la MISMA regla 3 que GET /{id_solicitud}/aprobacion. Sin filas (etapas
-    previas a EN_APROBACION) queda lista vacia y estado_global NULL.
+    Ordena por el workflow real de la modalidad y calcula estado_global con el
+    motor comun. Sin filas (etapas previas a EN_APROBACION) queda lista vacia y
+    estado_global NULL.
     """
     if not row:
         return row
     ap = row.get("aprobaciones") or []
-    ap.sort(key=lambda x: NIVELES_APROB.index(x["nivel"])
-            if x["nivel"] in NIVELES_APROB else len(NIVELES_APROB))
+    if row.get("etapa") in ("RECHAZADA", "CERRADA"):
+        row["aprobaciones"] = ap
+        row["estado_global"] = row["etapa"]
+        return row
+    motor = None
+    try:
+        from ...motor_aprobacion import service as _ms
+        motor = _ms.motor_code_por_modalidad(row.get("id_modalidad"))
+    except Exception:
+        motor = None
+
+    orden = {}
+    if motor:
+        try:
+            wf = _ms._workflow(db, motor)
+            for n in _ms._niveles(db, wf["id_workflow"]):
+                orden[n["nivel"]] = n["orden"]
+        except Exception:
+            orden = {}
+    if not orden:
+        orden = {n: i for i, n in enumerate(NIVELES_APROB)}
+
+    ap.sort(key=lambda x: orden.get(x["nivel"], len(orden) + 1))
     row["aprobaciones"] = ap
-    row["estado_global"] = (
-        estado_global_aprobaciones({x["nivel"]: x for x in ap},
-                                   [x["nivel"] for x in ap])
-        if ap else None
-    )
+    if motor and ap:
+        row["estado_global"] = _ms.estado_global_proceso(db, row["id_solicitud"], motor, row.get("etapa"))
+    else:
+        row["estado_global"] = (
+            estado_global_aprobaciones({x["nivel"]: x for x in ap},
+                                       [x["nivel"] for x in ap])
+            if ap else None
+        )
     return row
 
 
@@ -865,28 +943,31 @@ def validar_scope_solicitud(db: Session, user: dict, id_solicitud: int) -> dict:
     """Alcance geografico de la solicitud para los roles que lo tienen acotado.
 
     5 (DGR) y 9 (VIDECI Departamental) -> su departamento.
+    14 (Almacen) -> su departamento si tiene geografia asignada.
     8 (Alcalde) -> su municipio.
+    6 (UGR Municipio) y 7 (Responsable Local) -> su municipio si tiene geografia;
+    si no tiene municipio asignado, no se acota por no romper cuentas legadas.
     1, 2, 3, 4 -> nacional.
-    6 (UGR Municipio) y 7 (Responsable Local) -> sin filtro: no existe columna de
-    propiedad en rida.solicitud (solo id_usuario_crea), asi que no hay forma de
-    acotarlos por propietario. Limite conocido, documentado en
-    APROBACIONES_RIDA.md.
     """
     rol = user.get("id_rol")
-    if rol not in (5, 8, 9):
+    if rol not in (5, 6, 7, 8, 9, 14):
         return {}
     sol = _row(db, "SELECT id_municipio, id_departamento FROM rida.solicitud WHERE id_solicitud = :id",
                {"id": id_solicitud})
     if not sol:
         raise HTTPException(status_code=404, detail="Solicitud no encontrada")
-    if rol == 8:
-        if user.get("id_municipio") is None:
-            raise HTTPException(status_code=403, detail="El usuario no tiene municipio asignado")
-        if sol["id_municipio"] != user["id_municipio"]:
-            raise HTTPException(status_code=403, detail="Solicitud fuera de su municipio")
-        return {"id_municipio": sol["id_municipio"]}
+    if rol in (6, 7, 8):
+        if user.get("id_municipio"):
+            if sol["id_municipio"] != user["id_municipio"]:
+                raise HTTPException(status_code=403, detail="Solicitud fuera de su municipio")
+            return {"id_municipio": sol["id_municipio"]}
+        if user.get("id_departamento"):
+            if sol["id_departamento"] != user["id_departamento"]:
+                raise HTTPException(status_code=403, detail="Solicitud fuera de su departamento")
+            return {"id_departamento": sol["id_departamento"]}
+        return {}
     if user.get("id_departamento") is None:
-        raise HTTPException(status_code=403, detail="El usuario no tiene departamento asignado")
+        return {}
     if sol["id_departamento"] != user["id_departamento"]:
         raise HTTPException(status_code=403, detail="Solicitud fuera de su departamento")
     return {"id_departamento": sol["id_departamento"]}

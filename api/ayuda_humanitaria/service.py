@@ -15,7 +15,7 @@ departamento se resuelven por `solicitud.id_evento_rida -> evento_rida -> edan`.
 """
 
 import json
-from datetime import datetime
+from datetime import date, datetime
 
 from fastapi import HTTPException
 from sqlalchemy import text
@@ -59,8 +59,8 @@ ROLES_NIVEL = {
     "evaluacion": (3, 9),
     "determinacion": (3, 9),
     "autorizacion": (3, 9),
-    "almacen": (3, 9),
-    "despacho": (3, 9),
+    "almacen": (3, 9, 14),
+    "despacho": (3, 9, 14),
     "entrega": (3, 9),
     "cierre": (3, 9),
 }
@@ -122,6 +122,53 @@ def badge_de(db: Session, codigo: str | None) -> dict | None:
         FROM rida.cat_estado_rida
         WHERE codigo = :c AND activo
     """, {"c": codigo})
+
+
+def listar_cadena_flujo(db: Session) -> dict:
+    """GET /ayuda-humanitaria/aprobacion/cadena: catálogo real del workflow AH.
+
+    Lee `rida.workflow_nivel` (fuente vigente desde v2.70/v2.79), no las tablas
+    legadas de aprobaciones. Devuelve niveles, roles, alcance, etapa exigida y
+    etapa resultante para que el frontend dibuje la cadena sin replicarla.
+    """
+    filas = _rows(db, """
+        SELECT wn.nivel, wn.orden, wn.roles, wn.alcance, wn.etapa_exigida,
+               wn.etapa_resultante, wn.gate_code, wd.codigo AS motor
+        FROM rida.workflow_nivel wn
+        JOIN rida.workflow_definicion wd ON wd.id_workflow = wn.id_workflow
+        WHERE wd.codigo = 'AYUDA_HUMANITARIA'
+          AND wn.activo = TRUE
+        ORDER BY wn.orden
+    """, {})
+    ids_roles = sorted({int(r) for f in filas for r in (f.get("roles") or [])}) or [0]
+    roles_meta = {f["id_rol"]: f["nombre"] for f in _rows(
+        db, "SELECT id_rol, nombre FROM usuarios.rol WHERE id_rol = ANY(:ids)", {"ids": ids_roles}
+    )}
+    niveles = []
+    for f in filas:
+        roles = list(f.get("roles") or [])
+        niveles.append({
+            "codigo": f["nivel"],
+            "label": ETIQUETA_NIVEL.get(f["nivel"], f["nivel"].replace("_", " ").title()),
+            "roles": roles,
+            "nom_roles": [roles_meta.get(r, f"Rol {r}") for r in roles],
+            "alcance": f.get("alcance"),
+            "orden": f.get("orden"),
+            "etapa_exigida": f.get("etapa_exigida"),
+            "etapa_resultante": f.get("etapa_resultante"),
+            "gate_code": f.get("gate_code"),
+        })
+    return {
+        "motor": "AYUDA_HUMANITARIA",
+        "niveles": niveles,
+        "default": [n["codigo"] for n in niveles],
+        "accesible": {
+            "1": [n["codigo"] for n in niveles],
+            "2": [n["codigo"] for n in niveles],
+            **{str(role): [n["codigo"] for n in niveles if role in n["roles"]]
+               for role in ids_roles},
+        },
+    }
 
 
 def listar_cadena(db: Session) -> dict:
@@ -193,7 +240,7 @@ def asegurar_aprobaciones(db: Session, id_solicitud: int, id_modalidad: int) -> 
 def _get_niveles(db: Session, id_solicitud: int) -> dict:
     filas = _rows(db, """
         SELECT nivel, estado, observacion, por, fecha
-        FROM rida.aprobaciones_ayuda_humanitaria
+        FROM rida.workflow_aprobacion
         WHERE id_solicitud = :id_solicitud
     """, {"id_solicitud": id_solicitud})
     return {f["nivel"]: f for f in filas}
@@ -217,43 +264,13 @@ def estado_global(niveles: dict, cadena: list[str], etapa: str | None = None) ->
 
 
 def get_aprobaciones(db: Session, id_solicitud: int, user: dict | None = None) -> dict | None:
-    """Maquina completa: cadena + badge derivado + que puede hacer el token."""
-    sol = _sol_or_404(db, id_solicitud)
-    if user is not None:
-        validar_scope(db, user, id_solicitud)
-    if sol["etapa"] == "EN_APROBACION":
-        cadena = asegurar_aprobaciones(db, id_solicitud, sol["id_modalidad"])
-    else:
-        cadena = resolver_cadena(db, sol["id_modalidad"])
-    niveles = _get_niveles(db, id_solicitud)
-    mis_niveles = _niveles_del_usuario(user) if user else set()
-
-    aprobaciones: dict = {}
-    mi_nivel = None
-    for i, nivel in enumerate(cadena, start=1):
-        fila = niveles.get(nivel) or {}
-        estado = fila.get("estado") or "pendiente"
-        es_mio = nivel in mis_niveles
-        # Cadena SECUENCIAL: solo es accionable si todo lo anterior esta aprobado.
-        previos_ok = all(_estado_nivel(niveles, n) == "aprobado" for n in cadena[:i - 1])
-        puede_aprobar = es_mio and estado != "aprobado" and (i == 1 or previos_ok)
-        puede_devolver = (es_mio and i > 1
-                          and _estado_nivel(niveles, cadena[i - 2]) == "aprobado")
-        if es_mio and mi_nivel is None and estado != "aprobado":
-            mi_nivel = nivel
-        aprobaciones[nivel] = {
-            "nivel": nivel,
-            "orden": i,
-            "estado": estado,
-            "observacion": fila.get("observacion"),
-            "por": fila.get("por"),
-            "fecha": fila.get("fecha"),
-            "roles": list(ROLES_NIVEL.get(nivel, ())),
-            "alcance": ALCANCE_NIVEL[nivel],
-            "puede_aprobar": puede_aprobar,
-            "puede_devolver": puede_devolver,
-            "es_mio": es_mio,
-        }
+    """Maquina completa: delega al motor hibrido comun."""
+    from ..motor_aprobacion import service as motor_service
+    u = user or {"id_usuario": None, "id_rol": 1}
+    try:
+        return motor_service.obtener_aprobacion(db, id_solicitud, "AYUDA_HUMANITARIA", u)
+    except Exception:
+        return None
     badge = estado_global(niveles, cadena, sol["etapa"])
     return {
         "id_solicitud": sol["id_solicitud"],
@@ -337,14 +354,24 @@ def validar_scope(db: Session, user: dict, id_solicitud: int) -> dict:
 
 def _registrar_paso(db: Session, id_solicitud: int, paso_orden: int, paso_nombre: str,
                     accion: str, estado_resultante: str, observaciones: str | None,
-                    id_usuario: int) -> None:
+                    id_usuario: int, motor: str = "AYUDA_HUMANITARIA",
+                    nivel: str | None = None, tipo_evento: str | None = None,
+                    metadata: dict | None = None) -> None:
+    id_workflow = None
+    wf = _row(db, "SELECT id_workflow FROM rida.workflow_definicion WHERE codigo = :c", {"c": motor})
+    if wf:
+        id_workflow = wf["id_workflow"]
+    import json
     db.execute(text("""
         INSERT INTO rida.bitacora
-            (id_solicitud, paso_orden, paso_nombre, accion, estado_resultante, observaciones, id_usuario)
-        VALUES (:id, :orden, :nombre, :accion, :estado, :obs, :usr)
+            (id_solicitud, paso_orden, paso_nombre, accion, estado_resultante, observaciones,
+             id_usuario, motor, id_workflow, nivel, tipo_evento, metadata)
+        VALUES (:id, :orden, :nombre, :accion, :estado, :obs, :usr, :motor, :wf, :nivel,
+                :tipo, CAST(:meta AS jsonb))
     """), {"id": id_solicitud, "orden": paso_orden, "nombre": paso_nombre,
            "accion": accion, "estado": estado_resultante, "obs": observaciones,
-           "usr": id_usuario})
+           "usr": id_usuario, "motor": motor, "wf": id_workflow, "nivel": nivel,
+           "tipo": tipo_evento or accion, "meta": json.dumps(metadata or {})})
 
 
 # ============================================================================
@@ -384,7 +411,9 @@ def _sol_or_404(db: Session, id_solicitud: int) -> dict:
 
 def _derivados(db: Session, sol: dict) -> dict:
     """Badge (regla 3), dias_en_estado, asignado, tiene_motor. TODO derivado."""
-    cadena = resolver_cadena(db, sol["id_modalidad"])
+    from ..motor_aprobacion import service as _ms
+    _wf = _ms._workflow(db, "AYUDA_HUMANITARIA")
+    cadena = [n["nivel"] for n in _ms._niveles(db, _wf["id_workflow"])]
     niveles = _get_niveles(db, sol["id_solicitud"])
     badge = estado_global(niveles, cadena, sol.get("etapa"))
 
@@ -492,7 +521,7 @@ def listar_articulos(db: Session, id_solicitud: int) -> list:
 
 def _orden_actual(db: Session, id_solicitud: int) -> dict | None:
     return _row(db, """
-        SELECT id_entrega, id_almacen, nro_orden, estado_despacho, responsable,
+        SELECT id_entrega, id_almacen, nro_orden, estado, estado_despacho, responsable,
                transporte, placa, fecha_salida, fecha_entrega, firmas,
                id_documento, observaciones_acta, observaciones
         FROM rida.entrega
@@ -755,8 +784,13 @@ def guardar_evaluacion(db: Session, id_solicitud: int, id_usuario: int, body,
         VALUES (:id, :tec, :obs)
     """), {"id": id_solicitud, "tec": body.id_usuario_tecnico or id_usuario,
            "obs": body.observaciones})
+    _registrar_paso(db, id_solicitud, 1, "Evaluación técnica", "GUARDAR_EVALUACION",
+                    "EN_APROBACION", body.observaciones, id_usuario, nivel="evaluacion",
+                    tipo_evento="EVALUACION_GUARDADA")
     db.commit()
-    return aprobar_nivel(db, id_solicitud, "evaluacion", id_usuario, user)
+    from ..motor_aprobacion import service as _ms
+    resultado = _ms.aprobar_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", "evaluacion", user or {"id_usuario": id_usuario, "id_rol": 1}, None)
+    return _schema_aprobaciones_ayuda(db, resultado, id_solicitud)
 
 
 def _persistir_agregados(db: Session, id_solicitud: int, agregados: list,
@@ -857,6 +891,10 @@ def ejecutar_motor_calculo(db: Session, id_solicitud: int, user: dict | None,
         _registrar_ejecucion(
             db, id_solicitud, user["id_usuario"] if user else None,
             por_familia, version_map)
+        _registrar_paso(db, id_solicitud, 2, "Motor de cálculo", "EJECUTAR_CALCULO",
+                        "EN_APROBACION", None, user["id_usuario"] if user else id_usuario,
+                        nivel="determinacion", tipo_evento="CALCULO_EJECUTADO",
+                        metadata={"articulos": len(agregados), "familias": len(por_familia)})
         db.commit()
     return {
         "id_solicitud": id_solicitud,
@@ -904,6 +942,11 @@ def actualizar_articulo(db: Session, id_solicitud: int, id_articulo: int, body,
         """), {"id": id_solicitud, "art": id_articulo, "cant": body.cantidad or 0,
                "uni": art["unidad_de_medida"], "aprob": body.aprobado,
                "obs": body.observaciones})
+    _registrar_paso(db, id_solicitud, 2, "Ajuste manual de artículo", "ACTUALIZAR_ARTICULO",
+                    sol["etapa"], body.observaciones,
+                    user["id_usuario"] if user else id_usuario, nivel="determinacion",
+                    tipo_evento="ARTICULO_ACTUALIZADO",
+                    metadata={"id_articulo": id_articulo, "cantidad": body.cantidad})
     db.commit()
     return next((a for a in listar_articulos(db, id_solicitud)
                  if a["id_articulo"] == id_articulo), None)
@@ -911,7 +954,9 @@ def actualizar_articulo(db: Session, id_solicitud: int, id_articulo: int, body,
 
 def autorizar_ayuda(db: Session, id_solicitud: int, id_usuario: int,
                     user: dict | None = None) -> dict:
-    return aprobar_nivel(db, id_solicitud, "autorizacion", id_usuario, user)
+    from ..motor_aprobacion import service as _ms
+    resultado = _ms.aprobar_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", "autorizacion", user or {"id_usuario": id_usuario, "id_rol": 1}, None)
+    return _schema_aprobaciones_ayuda(db, resultado, id_solicitud)
 
 
 def rechazar_ayuda(db: Session, id_solicitud: int, id_usuario: int,
@@ -940,39 +985,59 @@ def rechazar_ayuda(db: Session, id_solicitud: int, id_usuario: int,
 
 def generar_orden_despacho(db: Session, id_solicitud: int, id_usuario: int, body,
                            user: dict | None = None) -> dict:
+    from ..almacenes.service import AlmacenesService
     sol = _sol_or_404(db, id_solicitud)
     if user is not None:
         validar_scope(db, user, id_solicitud)
-    if sol["etapa"] != "EN_APROBACION":
+    orden_existente = _orden_actual(db, id_solicitud)
+    if orden_existente:
+        from ..motor_aprobacion import service as _ms
+        niveles = _get_niveles(db, id_solicitud)
+        if (niveles.get("almacen") or {}).get("estado") != "aprobado" and sol["etapa"] == "APROBADA":
+            _ms.aprobar_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", "almacen", user or {"id_usuario": id_usuario, "id_rol": 1}, getattr(body, "observaciones", None))
+        aprob = _ms.obtener_aprobacion(db, id_solicitud, "AYUDA_HUMANITARIA", user or {"id_usuario": id_usuario, "id_rol": 1})
+        return {
+            "orden": get_orden_despacho(db, id_solicitud),
+            "pecosa": {
+                "id_entrega": orden_existente["id_entrega"],
+                "nro_orden": orden_existente["nro_orden"],
+                "tipo": "AYUDA_HUMANITARIA",
+                "estado": orden_existente["estado"],
+                "estado_despacho": orden_existente["estado_despacho"],
+            },
+            "aprobacion": _schema_aprobaciones_ayuda(db, aprob, id_solicitud),
+        }
+    if sol["etapa"] != "APROBADA":
         raise HTTPException(
             status_code=409,
-            detail=f"El motor debe estar iniciado (etapa EN_APROBACION, actual: {sol['etapa']})")
-    if _orden_actual(db, id_solicitud):
-        raise HTTPException(status_code=409, detail="El expediente ya tiene una orden de despacho")
-    anio = datetime.now().year
-    fila = _row(db, """
-        SELECT COALESCE(MAX(CAST(RIGHT(nro_orden, 4) AS INT)), 0) + 1 AS siguiente
-        FROM rida.entrega WHERE nro_orden LIKE :prefijo
-    """, {"prefijo": f"OD-{anio}-%"})
-    nro = f"OD-{anio}-{(fila['siguiente'] or 1):04d}"
-    if body.id_almacen is not None:
-        if not _row(db, "SELECT 1 AS ok FROM rida.cat_almacen WHERE id_almacen = :id",
-                    {"id": body.id_almacen}):
-            raise HTTPException(status_code=404, detail=f"Almacén {body.id_almacen} no encontrado")
-    db.execute(text("""
-        INSERT INTO rida.entrega
-            (id_solicitud, id_almacen, tipo, nro_orden, estado_despacho, estado, observaciones)
-        VALUES (:id, :alm, 'AYUDA_HUMANITARIA', :nro, 'GENERADA', 'AUTORIZADA', :obs)
-    """), {"id": id_solicitud, "alm": body.id_almacen, "nro": nro, "obs": body.observaciones})
-    if body.serie:
-        for item in body.serie:
-            db.execute(text("""
-                INSERT INTO rida.entrega_detalle (id_entrega, id_articulo, cantidad)
-                SELECT e.id_entrega, :art, :cant FROM rida.entrega e
-                WHERE e.nro_orden = :nro
-            """), {"art": item.id_articulo, "cant": item.cantidad, "nro": nro})
-    resultado = aprobar_nivel(db, id_solicitud, "almacen", id_usuario, user)
-    return {"orden": get_orden_despacho(db, id_solicitud), "aprobacion": resultado}
+            detail=f"La orden de despacho exige etapa APROBADA (actual: {sol['etapa']})")
+    id_almacen = getattr(body, "id_almacen", None) or 1
+    fecha_salida = getattr(body, "fecha_salida", None) or date.today()
+    responsable = getattr(body, "nombre_quien_recibe", None) or (user or {}).get("nombre") or "VIDECI"
+    payload = {
+        "id_solicitud": id_solicitud,
+        "id_solicitud_salida": None,
+        "tipo": "AYUDA_HUMANITARIA",
+        "fecha_salida": fecha_salida,
+        "nombre_quien_recibe": responsable,
+        "observaciones": getattr(body, "observaciones", None),
+        "despachar": False,
+        "detalle": [
+            {"id_articulo": item.id_articulo, "cantidad": float(item.cantidad)}
+            for item in (getattr(body, "serie", None) or [])
+        ],
+    }
+    try:
+        pecosa = AlmacenesService(db).crear_pecosa(id_almacen, payload, user or {"id_usuario": id_usuario, "id_rol": 1})
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    nro = pecosa["nro_orden"]
+    _registrar_paso(db, id_solicitud, 4, "Orden de despacho", "GENERAR_ORDEN_DESPACHO",
+                    "APROBADA", getattr(body, "observaciones", None), id_usuario, nivel="almacen",
+                    tipo_evento="ORDEN_DESPACHO_CREADA", metadata={"nro_orden": nro, "id_entrega": pecosa["id_entrega"]})
+    from ..motor_aprobacion import service as _ms
+    resultado = _ms.aprobar_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", "almacen", user or {"id_usuario": id_usuario, "id_rol": 1}, None)
+    return {"orden": get_orden_despacho(db, id_solicitud), "pecosa": pecosa, "aprobacion": _schema_aprobaciones_ayuda(db, resultado, id_solicitud)}
 
 
 def preparar_orden(db: Session, id_solicitud: int, body, user: dict | None = None) -> dict:
@@ -998,31 +1063,40 @@ def preparar_orden(db: Session, id_solicitud: int, body, user: dict | None = Non
     db.execute(text("""
         UPDATE rida.entrega SET estado_despacho = :e WHERE id_entrega = :id_entrega
     """), {"e": objetivo, "id_entrega": orden["id_entrega"]})
+    _registrar_paso(db, id_solicitud, 4, "Preparación de orden", "PREPARAR_ORDEN",
+                    sol["etapa"], None, (user or {}).get("id_usuario"), nivel="almacen",
+                    tipo_evento="ORDEN_PREPARADA", metadata={"estado": objetivo})
     db.commit()
     return get_orden_despacho(db, id_solicitud)
 
 
 def despachar_orden(db: Session, id_solicitud: int, id_usuario: int, body,
                     user: dict | None = None) -> dict:
+    from ..almacenes.service import AlmacenesService
     sol = _sol_or_404(db, id_solicitud)
     if user is not None:
         validar_scope(db, user, id_solicitud)
     orden = _orden_actual(db, id_solicitud)
     if not orden:
         raise HTTPException(status_code=404, detail="El expediente no tiene orden de despacho")
-    db.execute(text("""
-        UPDATE rida.entrega
-        SET estado_despacho = 'DESPACHADA',
-            fecha_salida = COALESCE(fecha_salida, NOW()),
-            transporte = COALESCE(:trans, transporte),
-            placa = COALESCE(:placa, placa),
-            observaciones = COALESCE(:obs, observaciones)
-        WHERE id_entrega = :id_entrega
-    """), {"trans": body.transporte, "placa": body.placa, "obs": body.observaciones,
-           "id_entrega": orden["id_entrega"]})
-    db.commit()
-    resultado = aprobar_nivel(db, id_solicitud, "despacho", id_usuario, user)
-    return {"orden": get_orden_despacho(db, id_solicitud), "aprobacion": resultado}
+    try:
+        despacho = AlmacenesService(db).despachar_pecosa(
+            orden["id_entrega"],
+            {
+                "transporte": getattr(body, "transporte", None),
+                "placa": getattr(body, "placa", None),
+                "observaciones": getattr(body, "observaciones", None),
+            },
+            user or {"id_usuario": id_usuario, "id_rol": 1},
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    _registrar_paso(db, id_solicitud, 5, "Despacho", "DESPACHAR", "AUTORIZADA",
+                    getattr(body, "observaciones", None), id_usuario, nivel="despacho",
+                    tipo_evento="DESPACHO_REGISTRADO", metadata=despacho)
+    from ..motor_aprobacion import service as _ms
+    resultado = _ms.aprobar_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", "despacho", user or {"id_usuario": id_usuario, "id_rol": 1}, None)
+    return {"orden": get_orden_despacho(db, id_solicitud), "despacho": despacho, "aprobacion": _schema_aprobaciones_ayuda(db, resultado, id_solicitud)}
 
 
 def registrar_acta(db: Session, id_solicitud: int, id_usuario: int, body,
@@ -1033,44 +1107,115 @@ def registrar_acta(db: Session, id_solicitud: int, id_usuario: int, body,
     orden = _orden_actual(db, id_solicitud)
     if not orden:
         raise HTTPException(status_code=404, detail="El expediente no tiene orden de despacho")
-    if body.id_documento is not None:
+    id_documento = getattr(body, "id_documento", None)
+    observaciones = getattr(body, "observaciones", None)
+    firmas = [f.model_dump() for f in (getattr(body, "firmas", None) or [])]
+    if id_documento is not None:
         if not _row(db, "SELECT 1 AS ok FROM repositorio.documentos WHERE id_documento = :id",
-                    {"id": body.id_documento}):
+                    {"id": id_documento}):
             raise HTTPException(
                 status_code=404,
-                detail=f"Documento {body.id_documento} no encontrado en el repositorio")
+                detail=f"Documento {id_documento} no encontrado en el repositorio")
+    id_acta = db.execute(text("""
+        INSERT INTO rida.acta_entrega (
+            id_entrega, id_solicitud, id_documento, firmas, observaciones,
+            fecha, id_usuario_registra, fuente
+        )
+        VALUES (
+            :id_entrega, :id_solicitud, :id_documento, CAST(:firmas AS jsonb), :observaciones,
+            NOW(), :id_usuario, 'ONLINE'
+        )
+        RETURNING id_acta_entrega
+    """), {
+        "id_entrega": orden["id_entrega"], "id_solicitud": id_solicitud,
+        "id_documento": id_documento, "firmas": json.dumps(firmas),
+        "observaciones": observaciones, "id_usuario": id_usuario,
+    }).scalar()
+    db.execute(text("UPDATE rida.entrega_beneficiario SET id_acta_entrega=:id_acta WHERE id_entrega=:id_entrega"),
+               {"id_acta": id_acta, "id_entrega": orden["id_entrega"]})
     db.execute(text("""
         UPDATE rida.entrega
         SET firmas = CAST(:firmas AS jsonb),
-            id_documento = :doc,
+            id_documento = COALESCE(:doc, id_documento),
             observaciones_acta = COALESCE(:obs, observaciones_acta),
             fecha_entrega = COALESCE(fecha_entrega, NOW())
         WHERE id_entrega = :id_entrega
-    """), {"firmas": json.dumps([f.model_dump() for f in (body.firmas or [])]),
-           "doc": body.id_documento, "obs": body.observaciones,
+    """), {"firmas": json.dumps(firmas),
+           "doc": id_documento, "obs": observaciones,
            "id_entrega": orden["id_entrega"]})
-    db.commit()
-    resultado = aprobar_nivel(db, id_solicitud, "entrega", id_usuario, user)
+    _registrar_paso(db, id_solicitud, 6, "Acta de recepción", "REGISTRAR_ACTA",
+                    "EN_APROBACION", observaciones, id_usuario, nivel="entrega",
+                    tipo_evento="ACTA_RECEPCION_REGISTRADA",
+                    metadata={"id_documento": id_documento, "id_acta_entrega": id_acta})
+    from ..motor_aprobacion import service as _ms
+    resultado = _ms.aprobar_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", "entrega", user or {"id_usuario": id_usuario, "id_rol": 1}, None)
     return {
         "acta": {
+            "id_acta_entrega": id_acta,
             "id_entrega": orden["id_entrega"],
             "nro_orden": orden["nro_orden"],
-            "firmas": body.firmas or [],
-            "id_documento": body.id_documento,
-            "observaciones": body.observaciones,
+            "firmas": firmas,
+            "id_documento": id_documento,
+            "observaciones": observaciones,
         },
         "aprobacion": resultado,
     }
 
 
+def _valida_entregas_con_evidencia(db: Session, id_solicitud: int) -> dict:
+    orden = _orden_actual(db, id_solicitud)
+    if not orden:
+        raise HTTPException(status_code=409, detail="No hay orden de despacho/ayuda humanitaria para cerrar")
+    entregas = _rows(db, """
+        SELECT id_entrega_beneficiario, cumple_evidencia, fotos_validas
+        FROM rida.v_entrega_evidencia_cumplimiento
+        WHERE id_solicitud = :id
+        ORDER BY id_entrega_beneficiario
+    """, {"id": id_solicitud})
+    if not entregas:
+        raise HTTPException(status_code=409, detail="No hay entregas por familia registradas para cerrar el expediente")
+    faltan = [r["id_entrega_beneficiario"] for r in entregas if not r["cumple_evidencia"]]
+    if faltan:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Faltan fotos de entrega/identificación con GPS en las entregas: {faltan}",
+        )
+    return orden
+
+
+def _schema_aprobaciones_ayuda(db: Session, resultado: dict, id_solicitud: int) -> dict:
+    sol = _row(db, "SELECT id_modalidad, etapa FROM rida.solicitud WHERE id_solicitud=:id", {"id": id_solicitud})
+    out = dict(resultado or {})
+    out.setdefault("id_solicitud", id_solicitud)
+    if sol:
+        out["id_modalidad"] = sol["id_modalidad"]
+        out.setdefault("etapa", sol["etapa"])
+    aprobaciones = out.get("aprobaciones") or {}
+    if isinstance(aprobaciones, dict):
+        cadena = out.get("cadena") or []
+        out["aprobaciones"] = [aprobaciones[n] for n in cadena if n in aprobaciones]
+    out.setdefault("aprobaciones", [])
+    out.setdefault("cadena", [])
+    return out
+
+
 def cerrar_ayuda(db: Session, id_solicitud: int, id_usuario: int,
                  user: dict | None = None, observaciones: str | None = None) -> dict:
-    resultado = aprobar_nivel(db, id_solicitud, "cierre", id_usuario, user)
-    if observaciones:
-        _registrar_paso(db, id_solicitud, 7, "Cierre del expediente", "CERRAR",
-                        "CERRADA", observaciones, id_usuario)
-        db.commit()
-    return resultado
+    from ..motor_aprobacion import service as _ms
+    sol = _row(db, "SELECT id_modalidad, etapa FROM rida.solicitud WHERE id_solicitud=:id", {"id": id_solicitud})
+    if sol and sol.get("etapa") == "CERRADA":
+        resultado = _ms.obtener_aprobacion(db, id_solicitud, "AYUDA_HUMANITARIA", user or {"id_usuario": id_usuario, "id_rol": 1})
+        return _schema_aprobaciones_ayuda(db, resultado, id_solicitud)
+    _valida_entregas_con_evidencia(db, id_solicitud)
+    niveles = _get_niveles(db, id_solicitud)
+    if (niveles.get("entrega") or {}).get("estado") != "aprobado":
+        _ms.aprobar_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", "entrega", user or {"id_usuario": id_usuario, "id_rol": 1}, observaciones)
+    resultado = _ms.aprobar_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", "cierre", user or {"id_usuario": id_usuario, "id_rol": 1}, None)
+    _registrar_paso(db, id_solicitud, 7, "Cierre del expediente", "CERRAR",
+                    "CERRADA", observaciones, id_usuario, nivel="cierre",
+                    tipo_evento="EXPEDIENTE_CERRADO")
+    db.commit()
+    return _schema_aprobaciones_ayuda(db, resultado, id_solicitud)
 
 
 # ============================================================================

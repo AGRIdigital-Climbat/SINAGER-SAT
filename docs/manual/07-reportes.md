@@ -35,6 +35,12 @@
 | Solicitudes por etapa/modalidad | `GET /api/v2/rida/solicitudes` |
 | Eventos con sus localidades | `GET /api/v2/rida/eventos`, `GET /api/v2/rida/evento/{id}/localidades` |
 | Necesidades por familia/localidad | `GET /api/v2/rida/necesidades/...` |
+| Reporte OND RIDA (KPI, stock, cobertura, trazabilidad, beneficiarios, apoyos) | `GET /api/v2/ond/rida/*` |
+| Reporte OND de evidencia de entrega | `GET /api/v2/ond/rida/evidencias` |
+| Reporte OND de sincronización offline | `GET /api/v2/ond/rida/offline-sync` |
+| Reporte OND de rehabilitación e insumos | `GET /api/v2/ond/rida/rehabilitacion` |
+| Reporte OND operativo por municipio/motor | `GET /api/v2/ond/rida/operacion` |
+| Reporte OND de maquinaria | `GET /api/v2/ond/rida/maquinaria` |
 | Búsqueda de personas | `GET /api/v2/rida/empadronamiento/personas/buscar` |
 
 ### 2.3 Población y ambiente

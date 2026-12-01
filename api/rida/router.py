@@ -8,7 +8,7 @@ from ..auth.permisos import module_permiso
 from ..edan.utils import require_rol, db_error
 from . import service
 from .schemas import (
-    CatTipoAlbergueResponse, CatEstadoFormularioResponse,
+    CatTipoAlbergueResponse,
     CatParentescoResponse, CatTipoDiscapacidadResponse,
     FormularioRidaCreate, FormularioRidaUpdate, FormularioRidaResponse,
     FamiliaCreate, FamiliaUpdate, FamiliaResponse,
@@ -41,12 +41,6 @@ def listar_cat_tipo_albergue(db: Session = Depends(get_db)):
     return SuccessResponse(message="Tipos de albergue listados correctamente", data=data, total=len(data))
 
 
-@router.get("/cat-estado-formulario", tags=[TAG_EMPADRONAMIENTO], response_model=DataListResponse[CatEstadoFormularioResponse],
-            summary="Estados de formulario",
-            description="Catálogo rida.cat_estado_formulario: PENDIENTE(1), EN_PROCESO(2), CERRADO(3).")
-def listar_cat_estado_formulario(db: Session = Depends(get_db)):
-    data = service.catalogo_estados_formulario(db)
-    return SuccessResponse(message="Estados de formulario listados correctamente", data=data, total=len(data))
 
 
 @router.get("/cat-parentesco", tags=[TAG_EMPADRONAMIENTO], response_model=DataListResponse[CatParentescoResponse],
@@ -79,7 +73,6 @@ def listar_cat_tipo_discapacidad(db: Session = Depends(get_db)):
 def listar_formularios(
     id_edan: int | None = Query(None, description="Filtrar por EDAN"),
     id_edan_localidad: int | None = Query(None),
-    id_estado: int | None = Query(None, description="1=PENDIENTE, 2=EN_PROCESO, 3=CERRADO"),
     id_usuario: int | None = Query(None),
     id_departamento: int | None = Query(None, description="Filtrar por departamento"),
     id_provincia: int | None = Query(None, description="Filtrar por provincia"),
@@ -93,7 +86,7 @@ def listar_formularios(
     try:
         data, total = service.listar_formularios(db, _user, {
             "id_edan": id_edan, "id_edan_localidad": id_edan_localidad,
-            "id_estado": id_estado, "id_usuario": id_usuario,
+            "id_usuario": id_usuario,
             "id_departamento": id_departamento, "id_provincia": id_provincia,
             "id_municipio": id_municipio,
         }, skip=skip, limit=limit, todos=todos)
@@ -106,7 +99,6 @@ def listar_formularios(
             summary="Mis formularios",
             description="6/7 → propios; 8 → municipio forzado; 5/9 → departamento forzado; 1-4 → todo el país.")
 def mis_formularios(
-    id_estado: int | None = Query(None),
     id_usuario: int | None = Query(None),
     id_departamento: int | None = Query(None, description="Filtrar por departamento"),
     id_provincia: int | None = Query(None, description="Filtrar por provincia"),
@@ -119,7 +111,7 @@ def mis_formularios(
 ):
     try:
         data, total = service.mis_formularios(db, _user, {
-            "id_estado": id_estado, "id_usuario": id_usuario,
+            "id_usuario": id_usuario,
             "id_departamento": id_departamento, "id_provincia": id_provincia,
             "id_municipio": id_municipio,
         }, skip=skip, limit=limit, todos=todos)
@@ -170,7 +162,7 @@ def crear_formulario(
             response_model=DataItemResponse[FormularioRidaResponse],
             dependencies=[Depends(require_rol(*ROLES_ESCRITURA))],
             summary="Actualizar formulario",
-            description="Actualiza id_edan y/o id_estado del formulario.")
+            description="Actualiza id_edan del formulario.")
 def actualizar_formulario(
     id_formulario: int,
     data: FormularioRidaUpdate,

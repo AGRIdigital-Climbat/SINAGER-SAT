@@ -25,7 +25,7 @@
 | 1 | `AYUDA_HUMANITARIA` | Ayuda humanitaria |
 | 2 | `RESPUESTA_RAPIDA_UMEE` | Respuesta rápida UMEE |
 | 3 | `REHABILITACION_INSUMOS` | Rehabilitación — insumos |
-| 4 | `REHABILITACION_RECONSTRUCCION` | Rehabilitación — reconstrucción |
+| 4 | `REHABILITACION_RECONSTRUCCION` | Rehabilitación — reconstrucción (inactiva: fuera del alcance operativo v2.79.0) |
 
 ## 3. Etapas y transiciones (v2.60.0)
 
@@ -39,87 +39,101 @@ POST ──► ENVIADA ──► EN_APROBACION ──► APROBADA ──► AUTO
 | Transición | Quién la mueve | Acción |
 |---|---|---|
 | `POST` → `ENVIADA` | Creador | `POST /rida/solicitudes` |
-| `ENVIADA` → `EN_APROBACION` | VIDECI Departamental (rol 9) | `PUT /{id}/aprobacion/validacion` |
-| `EN_APROBACION` → `APROBADA` | Viceministro (rol 15) | `PUT /{id}/aprobacion/revision_articulos` |
-| `APROBADA` → `AUTORIZADA` | Suministro (rol 17) | `PUT /{id}/aprobacion/suministro` |
-| `AUTORIZADA` → `DESPACHADA` | VIDECI Departamental (rol 9) | `PUT /{id}/aprobacion/despacho` |
-| `DESPACHADA` → `ENTREGADA` → `CERRADA` | UGR Municipio (rol 6) | `PUT /{id}/aprobacion/entrega` (cierre automático) |
-| `ENVIADA` / `EN_APROBACION` → `RECHAZADA` | Revisor | `POST /{id}/rechazar` |
-
-**Reglas:**
-
-- `CERRADA` y `RECHAZADA` son etapas finales.
-- Cada transición queda registrada en `rida.bitacora` (`GET /{id}/bitacora`).
-- **Alcance geográfico:** los roles 5 y 9 solo operan sobre su departamento y el
-  rol 8 sobre su municipio, en todas las transiciones y lecturas.
-- Las etapas `BORRADOR`, `EN_REVISION`, `OBSERVADA`, `VALIDADA`,
-  `EN_SUMINISTROS`, `DESPACHO_AUTORIZADO`, `EN_TRANSPORTE`, `RECIBIDA` y
-  `EN_DISTRIBUCION` ya no son alcanzables.
-- **Compatibilidad:** `POST /{id}/revisar|/validar|/observar|/corregir` se
-  mantienen como *shim* que traduce al motor (`revisar`/`validar` aprueban el
-  nivel accionable, `observar` lo devuelve, `corregir` responde 409). No
-  reactivan las etapas retiradas. Detalle en `APROBACIONES_RIDA.md` §"Endpoints
-  de etapa".
+| `ENVIADA` → `EN_APROBACION` | Rol habilitado por bandeja | `POST /rida/procesos/{id}/iniciar` o `POST /rida/{motor}/expedientes/{id}/iniciar` |
+| `ENVIADA` / `EN_APROBACION` → `RECHAZADA` | Revisor | `POST /rida/solicitudes/{id}/rechazar` |
+| `APROBADA` → `AUTORIZADA` | Rol del nivel en el motor | `PUT /rida/{motor}/expedientes/{id}/aprobacion/{nivel}` |
+| `AUTORIZADA` → `DESPACHADA` | VIDECI/Almacén según motor | `POST /almacenes/salidas/{id_entrega}/despachar` + aprobar nivel |
 
 ## 4. Niveles de aprobación
 
-- `GET /api/v2/rida/solicitudes/{id}/aprobacion` → cadena activa,
-  `estado_global` derivado y el estado de cada nivel, con `puede_aprobar` /
-  `puede_devolver` calculados para tu usuario.
-- `PUT /api/v2/rida/solicitudes/{id}/aprobacion/{nivel}` → **multipart/form-data**
-  (`aprobado`, `observacion`, `archivo`, `nombre_documento`, `fecha_documento`).
-- Compatibilidad legada: `POST /{id}/revisar|/validar|/observar` (JSON o
-  multipart) delegan en el mismo motor; `/{id}/corregir` → 409.
-- `GET /api/v2/rida/solicitudes/cat-cadena-aprobacion` → niveles, roles,
-  alcance y cadena por defecto (cachear en el frontend).
+La máquina vigente es el **motor híbrido** montado por modalidad:
 
-| Nivel | Quién lo visa | Alcance | Etapa exigida | Etapa tras aprobar |
-|---|---|---|---|---|
-| `validacion` | 9 (VIDECI Departamental) | departamento | `ENVIADA` | `EN_APROBACION` |
-| `viceministro` | 15 (Viceministro) | nacional | `EN_APROBACION` | — |
-| `dgea` | 16 (DGEA) | nacional | `EN_APROBACION` | — |
-| `revision_articulos` | 15 (Viceministro) | nacional | `EN_APROBACION` | `APROBADA` |
-| `suministro` | 17 (Gestión de Suministro) | nacional | `APROBADA` | `AUTORIZADA` |
-| `despacho` | 9 (VIDECI Departamental) | departamento | `AUTORIZADA` | `DESPACHADA` |
-| `entrega` | 6 (UGR Municipio) | municipio | `DESPACHADA` | `ENTREGADA` → `CERRADA` |
+```text
+/api/v2/rida/ayuda-humanitaria
+/api/v2/rida/respuesta-inmediata
+/api/v2/rida/rehabilitacion-insumos
+```
 
-Los roles 1 y 2 (superadmin / admin) pueden visar cualquier nivel, sin importar el
-alcance.
+Acciones:
 
-**La cadena no es una lista fija de 7.** Cada solicitud resuelve la suya según su
-modalidad (`rida.aprobacion_cadena`) y puede ser más corta, siempre incluyendo
-`validacion`, `revision_articulos`, `suministro`, `despacho` y `entrega`. Visar
-un nivel fuera de su cadena devuelve `400`. La modalidad **Ayuda Humanitaria**
-no usa este motor: gestiona sus visaciones con su propia cadena de 7 niveles
-(flujo de Ayuda Humanitaria) y este responde `409`/cadena vacía.
+```http
+GET /api/v2/rida/{motor}/expedientes/{id_solicitud}/aprobacion
+PUT /api/v2/rida/{motor}/expedientes/{id_solicitud}/aprobacion/{nivel}
+POST /api/v2/rida/{motor}/expedientes/{id_solicitud}/rechazar
+```
 
-**Secuencia estricta.** Solo se puede aprobar el **primer nivel no aprobado** de
-la cadena, y solo cuando la solicitud está en la etapa que ese nivel exige.
+Body de `PUT`:
 
-**Gates de negocio:**
+```json
+{
+  "aprobado": true,
+  "observacion": "opcional; obligatoria al devolver"
+}
+```
 
-- `validacion` exige el **checklist de instancia 1 completo** y el **Informe de
-  validación** adjunto en el mismo `PUT` (PDF, campo `archivo`).
-- `revision_articulos` exige un **cálculo operativo persistido** si la modalidad
-  tiene motor (`tiene_motor_calculo = TRUE`); si no, el visado es manual.
-- Aprobar `entrega` deja la solicitud en `CERRADA` automáticamente.
+Cadena AH actual:
 
-**Devolver** solo lo puede hacer quien tiene el turno y solo si el nivel anterior
-está `aprobado`; el primer nivel no se puede devolver.
+| Nivel | Roles | Etapa exigida | Etapa tras aprobar |
+|---|---:|---|---|
+| `evaluacion` | 3, 9 | `EN_APROBACION` | `EN_APROBACION` |
+| `determinacion` | 3, 9 | `EN_APROBACION` | `EN_APROBACION` |
+| `autorizacion` | 3, 9 | `EN_APROBACION` | `APROBADA` |
+| `almacen` | 14, 3, 9 | `APROBADA` | `AUTORIZADA` |
+| `despacho` | 14, 9 | `AUTORIZADA` | `DESPACHADA` |
+| `entrega` | 6, 3, 9 | `DESPACHADA` | `ENTREGADA` |
+| `cierre` | 3, 9 | `ENTREGADA` | `CERRADA` |
 
-> **Cambio de permisos (v2.60.0).** Salen de la cadena los roles 3 (VIDECI
-> Regional), 4 (UGR Sectores), 5 (DGR Gobernación), 8 (Alcalde) y 14 (Almacén).
-> Entran 15 (Viceministro), 16 (DGEA) y 17 (Gestión de Suministro).
+Cadena Respuesta Inmediata/UMEE:
+
+| Nivel | Roles |
+|---|---:|
+| `validacion` | 9 |
+| `conformacion` | 3, 9 |
+| `requerimiento` | 3, 9 |
+| `factibilidad` | 3, 9 |
+| `autorizacion` | 15, 16 |
+| `suministro` | 17 |
+| `entrega` | 6 |
+| `cierre` | 3 |
+
+Cadena Rehabilitación e insumos:
+
+| Nivel | Roles |
+|---|---:|
+| `validacion` | 9 |
+| `viceministro` | 15 |
+| `dgpr` | 19 |
+| `revision` | 15 |
+| `suministro` | 17 |
+| `despacho` | 9 |
+| `entrega` | 6 |
+| `descargo` | 3, 9 |
+
+**Gates funcionales (v2.79.0):** el motor valida `gate_code` para los niveles
+críticos, salvo roles 1/2 que pueden saltar por supervisión:
+
+- `checklist_instancia_1`: documentos válidos de instancia 1.
+- `calculo_operativo`: cálculo AH publicado.
+- `necesidades_persistidas`: necesidades del evento.
+- `orden_despacho`: existe PECOSA/orden AH.
+- `despacho_registrado` / `dispatch_registrado`: PECOSA despachada con stock.
+- `acta_recepcion`: acta de recepción/entrega.
+- `pecosa_creada`: PECOSA rehab creada.
+- `carpeta_descargo`: acta/descargo rehab.
+
+> **Alcance operativo:** desde v2.79.0 la Reconstrucción (`REHABILITACION_RECONSTRUCCION`)
+> queda fuera del flujo operativo y la modalidad aparece inactiva en catálogos.
 
 ## 5. Checklist del flujo completo
 
-- [ ] 1. Crear la solicitud desde un evento (`POST`).
-- [ ] 2. Subir los documentos de la instancia 1 (`POST /{id}/documentos`).
-- [ ] 3. Recorrer la cadena activa (`GET /{id}/aprobacion` para ver los niveles,
-      `PUT /{id}/aprobacion/{nivel}` para aprobar o devolver).
-- [ ] 4. Aprobar `validacion` adjuntando el informe de validación.
-- [ ] 5. Aprobar `viceministro` → `dgea` → `revision_articulos` → `suministro`
-      → `despacho` → `entrega` (el cierre es automático).
+- [ ] 1. Crear la solicitud desde un evento (`POST /rida/solicitudes`).
+- [ ] 2. Subir los documentos de la instancia 1 (`POST /rida/solicitudes/{id}/documentos`).
+- [ ] 3. Iniciar motor desde la bandeja (`POST /rida/procesos/{id}/iniciar`).
+- [ ] 4. Ver cadena activa con `GET /rida/{motor}/expedientes/{id}/aprobacion`.
+- [ ] 5. Aprobar/devolver niveles con `PUT /rida/{motor}/expedientes/{id}/aprobacion/{nivel}`.
+- [ ] 6. En AH, generar orden/PECOSA, despachar, registrar entregas/fotos y cerrar.
+- [ ] 7. En UMEE, enviar el expediente, crear PECOSA `EQUIPAMIENTO_UMEE`, despachar y cerrar.
+- [ ] 8. En Rehab, crear PECOSA `INSUMOS_REHABILITACION`, registrar maquinaria, acta de entrega al municipio y descargo.
 
 ## 6. Crear la solicitud
 
@@ -196,24 +210,43 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   -F "nombre_documento=Informe técnico" \
   http://localhost:8000/api/v2/rida/solicitudes/$ID/documentos
 
-# 2. Recorrer la cadena (secuencia estricta: uno tras otro)
-curl -X PUT -H "Authorization: Bearer $TOKEN" \
-  -F "aprobado=true" -F "archivo=@informe_validacion.pdf;type=application/pdf" \
-  -F "nombre_documento=Informe de validación" -F "fecha_documento=2026-10-29" \
-  .../solicitudes/$ID/aprobacion/validacion          # → EN_APROBACION
+# 2. Iniciar motor desde bandeja
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  .../procesos/$ID/iniciar
 
-curl -X PUT -H "Authorization: Bearer $TOKEN" -F "aprobado=true" \
-  .../solicitudes/$ID/aprobacion/viceministro        # rol 15
-curl -X PUT -H "Authorization: Bearer $TOKEN" -F "aprobado=true" \
-  .../solicitudes/$ID/aprobacion/dgea                # rol 16
-curl -X PUT -H "Authorization: Bearer $TOKEN" -F "aprobado=true" \
-  .../solicitudes/$ID/aprobacion/revision_articulos  # rol 15 → APROBADA
-curl -X PUT -H "Authorization: Bearer $TOKEN" -F "aprobado=true" \
-  .../solicitudes/$ID/aprobacion/suministro          # rol 17 → AUTORIZADA
-curl -X PUT -H "Authorization: Bearer $TOKEN" -F "aprobado=true" \
-  .../solicitudes/$ID/aprobacion/despacho            # rol 9 → DESPACHADA
-curl -X PUT -H "Authorization: Bearer $TOKEN" -F "aprobado=true" \
-  .../solicitudes/$ID/aprobacion/entrega             # rol 6 → CERRADA (automático)
+# 3. Recorrer la cadena del motor (secuencia estricta, JSON)
+# Motor ejemplo: REHABILITACION_INSUMOS
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"aprobado":true,"observacion":"validacion"}' \
+  .../rehabilitacion-insumos/expedientes/$ID/aprobacion/validacion
+
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"aprobado":true,"observacion":"viceministro"}' \
+  .../rehabilitacion-insumos/expedientes/$ID/aprobacion/viceministro
+
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"aprobado":true,"observacion":"dgpr"}' \
+  .../rehabilitacion-insumos/expedientes/$ID/aprobacion/dgpr
+
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"aprobado":true,"observacion":"revision"}' \
+  .../rehabilitacion-insumos/expedientes/$ID/aprobacion/revision
+
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"aprobado":true,"observacion":"suministro"}' \
+  .../rehabilitacion-insumos/expedientes/$ID/aprobacion/suministro
+
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"aprobado":true,"observacion":"despacho"}' \
+  .../rehabilitacion-insumos/expedientes/$ID/aprobacion/despacho
+
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"aprobado":true,"observacion":"entrega"}' \
+  .../rehabilitacion-insumos/expedientes/$ID/aprobacion/entrega
+
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"aprobado":true,"observacion":"descargo"}' \
+  .../rehabilitacion-insumos/expedientes/$ID/aprobacion/descargo
 
 # 3. Revisar la trazabilidad
 curl -H "Authorization: Bearer $TOKEN" .../bitacora
@@ -251,15 +284,15 @@ borrador). Contrato completo: `ARQUITECTURA_AYUDA_HUMANITARIA.md` §6.6-6.7 ·
 
 ```mermaid
 stateDiagram-v2
-    [*] --> ENVIADA: POST (motor arranca)
-    ENVIADA --> EN_APROBACION: aprobar 'validacion' (rol 9 + informe)
+    [*] --> ENVIADA: POST solicitud
+    ENVIADA --> EN_APROBACION: iniciar motor
     ENVIADA --> RECHAZADA: rechazar
-    EN_APROBACION --> APROBADA: aprobar 'revision_articulos' (rol 15)
-    EN_APROBACION --> RECHAZADA: rechazar
-    APROBADA --> AUTORIZADA: aprobar 'suministro' (rol 17)
-    AUTORIZADA --> DESPACHADA: aprobar 'despacho' (rol 9)
-    DESPACHADA --> ENTREGADA: aprobar 'entrega' (rol 6)
-    ENTREGADA --> CERRADA: automático
+    EN_APROBACION --> EN_APROBACION: aprobar niveles intermedios
+    EN_APROBACION --> APROBADA: autorizacion (AH) o revision (Rehab)
+    APROBADA --> AUTORIZADA: almacen + despacho
+    AUTORIZADA --> DESPACHADA: PECOSA despachada con stock
+    DESPACHADA --> ENTREGADA: acta/entrega según motor
+    ENTREGADA --> CERRADA: cierre
     CERRADA --> [*]
     RECHAZADA --> [*]
 ```
@@ -268,18 +301,15 @@ stateDiagram-v2
 
 | Error | Causa | Solución |
 |---|---|---|
-| `400 El nivel 'X' no pertenece a la cadena` | Tu modalidad no tiene ese nivel | Ver `GET /cat-cadena-aprobacion` |
-| `403 Rol N no autorizado para el nivel 'X'` | Tu rol no visa ese nivel | Ver §4 |
+| `400 Nivel no pertenece al workflow` | Tu modalidad no tiene ese nivel | Ver `GET /rida/{motor}/expedientes/{id}/aprobacion` |
+| `403 Rol sin permiso para este nivel` | Tu rol no visa ese nivel | Ver §4 |
 | `403 Solicitud fuera de su municipio/departamento` | La solicitud no está en tu jurisdicción | Revisa el municipio/departamento de la solicitud |
-| `409 Secuencia estricta: corresponde aprobar 'Y'` | Fuera de turno | Aprueba `Y` primero |
-| `409 Para aprobar 'X' la solicitud debe estar en …` | La etapa no es la que exige el nivel | Ver §4 |
-| `409 El checklist de instancia 1 no está completo` | Faltan documentos locales | Súbelos en `ENVIADA` |
-| `409 El informe de validación es obligatorio` | `PUT validacion` sin `archivo` | Adjunta el PDF en el mismo `PUT` |
-| `409 Falta un cálculo operativo` | Modalidad con motor en `revision_articulos` | Ejecuta `POST /ayuda-humanitaria/calculos` en modo operativo |
-| `409 La modalidad Ayuda Humanitaria gestiona sus visaciones…` | Modalidad AH | Usa el flujo de Ayuda Humanitaria |
-| `409 El modo operativo exige etapa EN_APROBACION` | `/calculos` operativo antes de abrir el motor AH | Abre el motor o usa `modo:"previsualizacion"` |
+| `409 Secuencia estricta: no es el nivel accionable` | Fuera de turno | Aprueba el primer nivel no aprobado |
+| `409 Etapa no valida para este nivel` | La etapa no es la que exige el nivel | Ver §4 |
+| `409 Gate no cumplido` | Falta requisito operativo del nivel | Sube checklist/ejecuta cálculo/crea PECOSA/despacha/actúa según §4 |
+| `409 Falta un cálculo operativo` | Modalidad con motor en `determinacion` | Ejecuta `POST /ayuda-humanitaria/calculos` en modo operativo |
+| `409 La PECOSA debe estar DESPACHADA antes de registrar entregas por familia` | PECOSA `GENERADA` sin despacho | Ejecuta `POST /almacenes/salidas/{id}/despachar` |
 | `422` al aprobar/devolver | Falta `aprobado`, o la `observacion`/`motivo` al devolver tiene menos de 10 caracteres | Ver §4 |
-| `404 Not Found` en `POST /{id}/revisar\|/validar` | Cliente apunta a una versión anterior a este shim | Actualiza el backend o usa `PUT /{id}/aprobacion/{nivel}` |
 
 ---
 

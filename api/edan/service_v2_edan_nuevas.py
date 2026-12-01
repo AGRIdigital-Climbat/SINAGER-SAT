@@ -150,7 +150,7 @@ def _cond_alguna_foto() -> str:
 
 
 def listar_edans_nuevo(db: Session, user: dict, f: dict, skip: int, limit: int,
-                       todos: bool) -> tuple[list, int]:
+                       todos: bool, modo: str = "detallado") -> tuple[list, int]:
     """Mismos filtros/scope que el GET / viejo (`_filtros_dep`: scope
     geográfico forzado; roles 6/7 → sólo sus EDAN) pero con items estilo
     nuevo (cabecera §20.16 sin `version`/`id_local` + `localidades[]`
@@ -178,7 +178,10 @@ def listar_edans_nuevo(db: Session, user: dict, f: dict, skip: int, limit: int,
     items = []
     for r in rows:
         item = _edan_public(db, r)
-        item["localidades"] = _localidades_docs(db, user, item["id_edan"])
+        item["localidades"] = _localidades_docs(db, user, item["id_edan"],
+                                                  comprimido=(modo == "compacto"))
+        if modo == "compacto":
+            item["sumatorias"] = service_viejo._get_sumatorias(db, item["id_edan"])
         # Histórico Excel: num_localidades = comunidades declaradas en LUGAR.
         if item.get("procedencia") == "excel_legacy" and item["localidades"]:
             loc_name = item["localidades"][0].get("cabecera", {}).get("localidad", "")

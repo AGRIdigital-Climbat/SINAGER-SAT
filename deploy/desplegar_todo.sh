@@ -553,13 +553,25 @@ ok "Archivo .env configurado (host: 127.0.0.1)"
 step 8 "Creando directorio de uploads..."
 
 UPLOADS_DIR="$PROJECT_DIR/uploads/reports"
-if [ ! -d "$UPLOADS_DIR" ]; then
-    mkdir -p "$UPLOADS_DIR"
-    chown -R "$REAL_USER":"$(id -gn "$REAL_USER")" "$PROJECT_DIR/uploads" 2>/dev/null || true
-    ok "Directorio de uploads creado: $UPLOADS_DIR"
-else
-    ok "Directorio de uploads ya existe"
-fi
+mkdir -p "$UPLOADS_DIR"
+chown -R "$REAL_USER":"$(id -gn "$REAL_USER")" "$PROJECT_DIR/uploads" 2>/dev/null || true
+ok "Directorio de uploads creado: $UPLOADS_DIR"
+
+# Subdirectorios de upload usados por los modulos (EDAN, RIDA, almacenes, repositorio)
+mkdir -p "$PROJECT_DIR/uploads/edan/documentos" \
+         "$PROJECT_DIR/uploads/rida/documentos" \
+         "$PROJECT_DIR/uploads/rida/solicitudes" \
+         "$PROJECT_DIR/uploads/rida/umee" \
+         "$PROJECT_DIR/uploads/almacenes/entregas" \
+         "$PROJECT_DIR/uploads/repositorio/municipal"
+chown -R "$REAL_USER":"$(id -gn "$REAL_USER")" \
+       "$PROJECT_DIR/uploads/edan" \
+       "$PROJECT_DIR/uploads/rida" \
+       "$PROJECT_DIR/uploads/almacenes" \
+       "$PROJECT_DIR/uploads/repositorio/municipal" 2>/dev/null || true
+chmod 755 "$PROJECT_DIR/uploads/edan" "$PROJECT_DIR/uploads/rida" \
+          "$PROJECT_DIR/uploads/almacenes" "$PROJECT_DIR/uploads/repositorio" 2>/dev/null || true
+ok "Subdirectorios de upload (edan/rida/almacenes/repositorio) listos"
 
 # MotorIA: documentos PDF y clave maestra de cifrado
 mkdir -p "$PROJECT_DIR/uploads/motor_ia" "$PROJECT_DIR/.keys"

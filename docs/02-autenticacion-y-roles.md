@@ -94,6 +94,7 @@ Esquema `usuarios`:
 | 15 | Viceministro | RIDA.CREATE/READ/UPDATE (v2.60.0) |
 | 16 | DGEA | RIDA.CREATE/READ/UPDATE (v2.60.0) |
 | 17 | Gestión de Suministro | RIDA.CREATE/READ/UPDATE (v2.60.0) |
+| 19 | DGPR | RIDA.CREATE/READ/UPDATE (v2.76.0; rehabilitación e insumos) |
 | 12 | Usuario recolector | *(sin permisos explícitos)* |
 | 13 | Observador local | *(sin permisos explícitos)* |
 
@@ -104,23 +105,24 @@ Los roles 1 y 2 poseen además `permisos = "full_access"` en el login y **bypase
 1. **`module_permiso(modulo)`** — `api/auth/permisos.py:7-34`. Se aplica como dependencia de router; mapea método HTTP → acción y consulta `usuarios.permiso`. **by-pass automático de READ para todos los roles** y de todo para el rol 1. Lo usan `rida/router.py:20`, `rida/solicitudes/router.py:19`, `edan/*`, `repositorio/router.py:27`, `firma_digital/router.py:17`.
 2. **`permiso_required(modulo, accion)`** — `api/auth/permisos.py:37-61`. Idem con acción explícita; usado en `shared/router.py:27` (v1).
 3. **`require_rol(*roles)`** — `api/edan/utils.py:6` y `api/sinb/utils.py:17` (implementaciones duplicadas). Grupos SINB en `api/sinb/utils.py:8-13`.
-4. **Aprobación por nivel (solicitudes RIDA)** — `api/rida/solicitudes/service.py` (matriz `ROLES_NIVEL`, v2.60.0):
+4. **Aprobación por nivel (motor híbrido RIDA)** — `api/motor_aprobacion/service.py`
+   lee `rida.workflow_nivel.roles`; ejemplo AH actual (v2.79.0):
 
 ```python
-ROLES_NIVEL = {
-    "validacion":         (9,),   # VIDECI Departamental (alcance departamento)
-    "viceministro":       (15,),  # Viceministro (nacional)
-    "dgea":               (16,),  # DGEA (nacional)
-    "revision_articulos": (15,),  # Viceministro (nacional)
-    "suministro":         (17,),  # Gestión de Suministro (nacional)
-    "despacho":           (9,),   # VIDECI Departamental (alcance departamento)
-    "entrega":            (6,),   # UGR Municipio (alcance municipio)
+ROLES_NIVEL_AYUDA_HUMANITARIA = {
+    "evaluacion":    (3, 9),
+    "determinacion": (3, 9),
+    "autorizacion":  (3, 9),
+    "almacen":       (14, 3, 9),
+    "despacho":      (14, 9),
+    "entrega":       (6, 3, 9),
+    "cierre":        (3, 9),
 }
 ```
 
 Secuencia estricta: solo se aprueba el primer nivel no aprobado; los roles 1 y 2
-bypasean rol y alcance en cualquier nivel. Los roles 3, 4, 5, 8 y 14 no visan
-ningún nivel desde v2.60.0.
+bypasean rol y alcance en cualquier nivel. Desde v2.79.0 los roles 14 (almacén)
+y 6 (municipio) vuelven a visar niveles AH.
 
 **Restricciones adicionales RIDA:**
 

@@ -73,41 +73,6 @@ DESC_CADENA_APROBACION = (
 )
 
 
-@router.get("/cat-cadena-aprobacion", tags=[TAG_SOLICITUDES],
-            response_model=DataItemResponse[CadenaAprobacionResponse],
-            summary="Cadenas de aprobación institucional",
-            description=DESC_CADENA_APROBACION)
-def listar_cadena_aprobacion(db: Session = Depends(get_db)):
-    return SuccessResponse(message="Cadenas de aprobación obtenidas correctamente",
-                           data=service.listar_cadenas_aprobacion(db))
-
-
-@router.put("/cat-cadena-aprobacion/{id_modalidad}", tags=[TAG_SOLICITUDES],
-            dependencies=[Depends(require_rol(*ROLES_CONFIG_APROBACION))],
-            response_model=DataItemResponse[CadenaAprobacionResponse],
-            summary="Configurar la cadena de una modalidad",
-            description="Reemplaza la cadena de la modalidad por la lista de niveles enviada.\n\n"
-                        "La cadena debe ser un subconjunto **ordenado** de los 7 niveles "
-                        "canónicos (ej. `[\"validacion\",\"viceministro\",\"dgea\","
-                        "\"revision_articulos\",\"suministro\",\"despacho\",\"entrega\"]`); no se "
-                        "admiten niveles nuevos ni reordenes fuera del orden semántico, y debe "
-                        "incluir `validacion`, `revision_articulos`, `suministro`, `despacho` y "
-                        "`entrega` (son los niveles con trigger de etapa: sin ellos la "
-                        "solicitud no puede avanzar).\n\n"
-                        "Responde **409** si la modalidad es Ayuda Humanitaria (usa su propia "
-                        "cadena de 7 niveles) o si hay solicitudes de esa modalidad con el "
-                        "motor activo (`ENVIADA`..`ENTREGADA`): cambiarla en caliente "
-                        "dejaría esas solicitudes con filas de una cadena que ya no existe.")
-def actualizar_cadena_aprobacion(
-    id_modalidad: int,
-    body: CadenaAprobacionUpdateRequest,
-    db: Session = Depends(get_db),
-    _user=Depends(get_current_user),
-):
-    data = service.reemplazar_cadena_modalidad(db, id_modalidad, body.niveles)
-    return SuccessResponse(message="Cadena de aprobación actualizada correctamente", data=data)
-
-
 @router.post("", tags=[TAG_SOLICITUDES], status_code=201, response_model=DataItemResponse[SolicitudResponse],
              summary="Crear solicitud desde evento RIDA",
              description="Crea una nueva solicitud vinculada al **evento RIDA** (padre, `id_evento_rida`). "
@@ -405,213 +370,19 @@ DESC_PUT_APROBACION = (
 )
 
 
-@router.get("/{id_solicitud}/aprobacion", tags=[TAG_SOLICITUDES],
-            response_model=DataItemResponse[AprobacionesSolicitudResponse],
-            summary="Obtener la máquina de aprobaciones de la solicitud",
-            description="Vista de la cadena **activa** de esta solicitud: `cadena` resuelta, "
-                        "`estado_global` derivado y, por nivel, su estado, la `observacion` de "
-                        "devolución, quién y cuándo.\n\n"
-                        "Es auto-suficiente: incluye la cadena, así que el frontend no necesita "
-                        "el catálogo para pintar el detalle.\n\n"
-                        "Cada nivel trae `puede_aprobar` / `puede_devolver` / `es_mio`, ya "
-                        "calculados con el rol, el alcance y la etapa del token. **No hay que derivar "
-                        "\"quién puede actuar\" de `estado_global`**: es el badge del primer nivel "
-                        "no aprobado (EN_VALIDACION → VICEMINISTRO → DGEA → REVISION_ARTICULOS "
-                        "→ SUMINISTRO → DESPACHO → EN_ENTREGA; completo = ENTREGADO) y una "
-                        "etiqueta de resumen; use `puede_aprobar`.\n\n"
-                        "Para la modalidad Ayuda Humanitaria devuelve cadena vacía y "
-                        "`estado_global` null (motor propio de 7 niveles).\n\n"
-                        "La cabecera completa sigue viniendo de `GET /{id_solicitud}`; este "
-                        "endpoint devuelve SOLO la máquina.")
-def obtener_aprobacion(id_solicitud: int, db: Session = Depends(get_db),
-                       _user=Depends(get_current_user)):
-    data = service.get_aprobaciones(db, id_solicitud, user=_user)
-    if not data:
-        raise HTTPException(status_code=404, detail="Solicitud no encontrada")
-    return SuccessResponse(message="Aprobaciones de la solicitud obtenidas correctamente", data=data)
-
-
-@router.put("/{id_solicitud}/aprobacion/{nivel}", tags=[TAG_SOLICITUDES],
-            response_model=DataItemResponse[AprobacionesSolicitudResponse],
-            summary="Aprobar o devolver un nivel de la cadena",
-            description=DESC_PUT_APROBACION)
-async def set_aprobacion_nivel(
-    id_solicitud: int,
-    nivel: str,
-    aprobado: bool | None = Form(None),
-    observacion: str | None = Form(None),
-    aprobar: bool | None = Form(None),
-    observaciones: str | None = Form(None),
-    archivo: UploadFile | None = File(None),
-    nombre_documento: str | None = Form(None),
-    fecha_documento: str | None = Form(None),
-    db: Session = Depends(get_db),
-    _user=Depends(get_current_user),
-):
-    if nivel not in service.NIVELES_APROB:
-        raise HTTPException(status_code=400,
-                            detail=f"Nivel inválido. Válidos: {service.NIVELES_APROB}")
-    aprobado_final = aprobado if aprobado is not None else aprobar
-    if aprobado_final is None:
-        raise HTTPException(status_code=422, detail="Debe enviar 'aprobado' (o 'aprobar')")
-    obs = observacion if observacion is not None else observaciones
-    if aprobado_final:
-        informe = None
-        if archivo is not None:
-            from datetime import datetime
-            sol = service.obtener_solicitud(db, id_solicitud)
-            if not sol:
-                raise HTTPException(status_code=404, detail="Solicitud no encontrada")
-            fecha_dt = date.today()
-            if fecha_documento:
-                try:
-                    fecha_dt = datetime.strptime(fecha_documento, "%Y-%m-%d").date()
-                except ValueError:
-                    raise HTTPException(status_code=400,
-                                        detail="fecha_documento debe ser YYYY-MM-DD")
-            subfolder = f"rida/solicitudes/{id_solicitud}"
-            path, tamano, hash_sha, _ = await save_documento_pdf(
-                archivo, db, _user["id_usuario"], subfolder, sol["id_municipio"])
-            informe = {
-                "path_archivo": path, "tamano": tamano, "hash_sha": hash_sha,
-                "nombre_original": archivo.filename or "informe.pdf",
-                "fecha_documento": fecha_dt,
-                "nombre_documento": nombre_documento or "Informe de validación departamental",
-                "observaciones": None,
-            }
-        data = service.aprobar_nivel(db, id_solicitud, nivel, _user["id_usuario"],
-                                     user=_user, informe=informe)
-        msg = f"Aprobación {nivel} registrada"
-    else:
-        data = service.devolver_nivel(db, id_solicitud, nivel, (obs or "").strip(),
-                                      _user["id_usuario"], user=_user)
-        msg = f"Devolución de {nivel} registrada"
-    return SuccessResponse(message=msg, data=data)
-
-
 @router.post("/{id_solicitud}/rechazar", tags=[TAG_SOLICITUDES], response_model=DataItemResponse[SolicitudResponse],
              summary="Rechazar solicitud (ENVIADA/EN_APROBACION → RECHAZADA)",
              description="Rechaza la solicitud de forma terminal.")
 def rechazar(id_solicitud: int, body: TransicionRequest,
              db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    data = service.rechazar_solicitud(db, id_solicitud, _user["id_usuario"], body.observaciones, user=_user)
+    sol = service.obtener_solicitud(db, id_solicitud)
+    if not sol:
+        raise HTTPException(status_code=404, detail="Solicitud no encontrada")
+    from ...motor_aprobacion import service as _ms
+    motor = _ms.motor_code_por_modalidad(sol["id_modalidad"])
+    if motor:
+        _ms.rechazar_solicitud(db, id_solicitud, motor, body.observaciones or "", _user)
+    else:
+        service.rechazar_solicitud(db, id_solicitud, _user["id_usuario"], body.observaciones, user=_user)
+    data = service.obtener_solicitud(db, id_solicitud)
     return SuccessResponse(message="Solicitud rechazada", data=data)
-
-
-# ============================================================================
-#  Compatibilidad v2.60.0: acciones de etapa retiradas (shim)
-# ============================================================================
-# El frontend legado sigue llamando POST /{id}/revisar|/validar|/observar|
-# /corregir. Se mantienen como adaptadores al motor de 7 niveles para no romper
-# a los clientes antiguos; el contrato recomendado es
-# PUT /{id}/aprobacion/{nivel} y GET /{id}/aprobacion.
-
-DESC_LEGACY = (
-    "**Compatibilidad (v2.60.0).** Acción de etapa retirada que se traduce al "
-    "motor de 7 niveles: `revisar`/`validar` aprueban el nivel accionable (o "
-    "inician el motor de Ayuda Humanitaria desde ENVIADA); `observar` devuelve "
-    "el nivel accionable al anterior (motivo >= 10 caracteres); `corregir` ya "
-    "no aplica (409). Contrato recomendado: `PUT /{id_solicitud}/aprobacion/{nivel}`."
-)
-
-
-async def _payload_legacy(request: Request) -> dict:
-    """Acepta JSON o multipart/form-data (para adjuntar el informe PDF)."""
-    ctype = (request.headers.get("content-type") or "").lower()
-    if "multipart/form-data" in ctype or "application/x-www-form-urlencoded" in ctype:
-        form = await request.form()
-        return {
-            "observacion": (form.get("motivo") or form.get("observacion")
-                            or form.get("observaciones")),
-            "archivo": form.get("archivo"),
-            "nombre_documento": form.get("nombre_documento"),
-            "fecha_documento": form.get("fecha_documento"),
-        }
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    if not isinstance(body, dict):
-        body = {}
-    return {
-        "observacion": (body.get("motivo") or body.get("observacion")
-                        or body.get("observaciones")),
-        "archivo": None,
-        "nombre_documento": body.get("nombre_documento"),
-        "fecha_documento": body.get("fecha_documento"),
-    }
-
-
-async def _transicion_legacy(id_solicitud: int, accion: str, request: Request,
-                             db: Session, _user: dict):
-    payload = await _payload_legacy(request)
-    informe = None
-    archivo = payload.get("archivo")
-    if (accion in ("revisar", "validar") and archivo is not None
-            and not isinstance(archivo, str)):
-        sol = service.obtener_solicitud(db, id_solicitud)
-        if not sol:
-            raise HTTPException(status_code=404, detail="Solicitud no encontrada")
-        if (sol["id_modalidad"] != service.MODALIDAD_AYUDA_HUMANITARIA
-                and sol["etapa"] == "ENVIADA"):
-            fecha_dt = date.today()
-            if payload.get("fecha_documento"):
-                try:
-                    fecha_dt = datetime.strptime(
-                        payload["fecha_documento"], "%Y-%m-%d").date()
-                except ValueError:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="fecha_documento debe ser YYYY-MM-DD")
-            subfolder = f"rida/solicitudes/{id_solicitud}"
-            path, tamano, hash_sha, _ = await save_documento_pdf(
-                archivo, db, _user["id_usuario"], subfolder,
-                sol["id_municipio"])
-            informe = {
-                "path_archivo": path, "tamano": tamano, "hash_sha": hash_sha,
-                "nombre_original": archivo.filename or "informe.pdf",
-                "fecha_documento": fecha_dt,
-                "nombre_documento": (payload.get("nombre_documento")
-                                     or "Informe de validación departamental"),
-                "observaciones": None,
-            }
-    data, message = service.transicion_legacy(
-        db, id_solicitud, accion, _user["id_usuario"], _user,
-        observacion=payload.get("observacion"), informe=informe)
-    return SuccessResponse(message=message, data=data)
-
-
-@router.post("/{id_solicitud}/revisar", tags=[TAG_SOLICITUDES],
-             summary="[Compat] Revisar (→ aprobar validación / iniciar AH)",
-             description=DESC_LEGACY)
-async def revisar_legacy(id_solicitud: int, request: Request,
-                         db: Session = Depends(get_db),
-                         _user=Depends(get_current_user)):
-    return await _transicion_legacy(id_solicitud, "revisar", request, db, _user)
-
-
-@router.post("/{id_solicitud}/validar", tags=[TAG_SOLICITUDES],
-             summary="[Compat] Validar (→ aprobar nivel accionable)",
-             description=DESC_LEGACY)
-async def validar_legacy(id_solicitud: int, request: Request,
-                         db: Session = Depends(get_db),
-                         _user=Depends(get_current_user)):
-    return await _transicion_legacy(id_solicitud, "validar", request, db, _user)
-
-
-@router.post("/{id_solicitud}/observar", tags=[TAG_SOLICITUDES],
-             summary="[Compat] Observar (→ devolver nivel accionable)",
-             description=DESC_LEGACY)
-async def observar_legacy(id_solicitud: int, request: Request,
-                          db: Session = Depends(get_db),
-                          _user=Depends(get_current_user)):
-    return await _transicion_legacy(id_solicitud, "observar", request, db, _user)
-
-
-@router.post("/{id_solicitud}/corregir", tags=[TAG_SOLICITUDES],
-             summary="[Compat] Corregir (retirada: 409)",
-             description=DESC_LEGACY)
-async def corregir_legacy(id_solicitud: int, request: Request,
-                          db: Session = Depends(get_db),
-                          _user=Depends(get_current_user)):
-    return await _transicion_legacy(id_solicitud, "corregir", request, db, _user)

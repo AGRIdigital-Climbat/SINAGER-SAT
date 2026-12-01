@@ -19,6 +19,8 @@ from ..response import DataItemResponse, DataListResponse, MessageResponse, Succ
 from ..auth.permisos import module_permiso
 from ..edan.utils import require_rol
 from . import service
+from ..motor_aprobacion import service as motor_service
+from ..motor_aprobacion.schemas import WorkflowAprobacionResponse
 from .schemas import (
     ActaRecepcionCreate, AprobacionAyudaRequest, AprobacionesAyudaResponse,
     ArticuloUpdate, CalculoCabeceraResponse, CalculoDetalleResponse, CalculoRequest,
@@ -79,15 +81,15 @@ def listar_estados(db: Session = Depends(get_db)):
 
 
 @router.get("/aprobacion/cadena", tags=[TAG_AYUDA],
-            summary="Niveles, roles, alcance y cadenas del motor",
-            description=DESC_CADENA)
-def listar_cadena(db: Session = Depends(get_db)):
-    return DataItemResponse(message="Cadena obtenida correctamente", data=service.listar_cadena(db))
+            summary="Catálogo de la cadena AH (workflow real)",
+            description=(
+                "Devuelve niveles, roles, alcance, etapas y gates del workflow "
+                "`AYUDA_HUMANITARIA` leyendo `rida.workflow_nivel`."
+            ))
+def listar_cadena_ayuda(db: Session = Depends(get_db)):
+    data = service.listar_cadena_flujo(db)
+    return SuccessResponse(message="Cadena AH obtenida correctamente", data=data)
 
-
-# ---------------------------------------------------------------------------
-#  Reglas del motor de calculo por KITS (dinamico, §2.6): catalogo -> COMPLETO
-# ---------------------------------------------------------------------------
 
 @router.get("/reglas-calculo", tags=[TAG_AYUDA],
             response_model=DataListResponse[ReglaCalculoKitResponse],
@@ -390,9 +392,8 @@ def listar_expedientes(
                          "instancia 1 completo (409 si no).")
 def iniciar_motor(id_solicitud: int, body: TransicionAyudaRequest | None = None,
                   db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    obs = body.observaciones if body else None
-    data = service.iniciar_motor(db, id_solicitud, _user["id_usuario"], _user, obs)
-    return DataItemResponse(message="Motor de ayuda humanitaria iniciado", data=data)
+    data = motor_service.iniciar_motor(db, id_solicitud, "AYUDA_HUMANITARIA", _user)
+    return DataItemResponse(message="Motor de ayuda humanitaria iniciado", data=service._schema_aprobaciones_ayuda(db, data, id_solicitud))
 
 
 @router.get("/expedientes/{id_solicitud}", tags=[TAG_AYUDA],
@@ -415,32 +416,26 @@ def get_expediente(id_solicitud: int, db: Session = Depends(get_db),
 # ---------------------------------------------------------------------------
 
 @router.get("/expedientes/{id_solicitud}/aprobacion", tags=[TAG_AYUDA],
-            response_model=DataItemResponse[AprobacionesAyudaResponse],
+            response_model=DataItemResponse[WorkflowAprobacionResponse],
             summary="Máquina de aprobaciones del expediente",
-            description="Cadena resuelta, `estado_global` (badge derivado) y por nivel: "
-                        "estado, observacion, por/fecha, `puede_aprobar`, `puede_devolver` "
-                        "y `es_mio` ya calculados con el rol y alcance del token.")
+            description="Motor híbrido común.")
 def get_aprobacion(id_solicitud: int, db: Session = Depends(get_db),
                    _user=Depends(get_current_user)):
-    data = service.get_aprobaciones(db, id_solicitud, _user)
-    if not data:
-        from fastapi import HTTPException
-        raise HTTPException(status_code=404, detail="Solicitud no encontrada")
+    data = motor_service.obtener_aprobacion(db, id_solicitud, "AYUDA_HUMANITARIA", _user)
     return DataItemResponse(message="Aprobaciones obtenidas correctamente", data=data)
 
 
 @router.put("/expedientes/{id_solicitud}/aprobacion/{nivel}", tags=[TAG_AYUDA],
-            response_model=DataItemResponse[AprobacionesAyudaResponse],
+            response_model=DataItemResponse[WorkflowAprobacionResponse],
             summary="Aprobar o devolver un nivel",
-            description=DESC_PUT_APROBACION)
+            description="Motor híbrido común.")
 def set_aprobacion_nivel(id_solicitud: int, nivel: str, body: AprobacionAyudaRequest,
                          db: Session = Depends(get_db), _user=Depends(get_current_user)):
     if body.aprobado:
-        data = service.aprobar_nivel(db, id_solicitud, nivel, _user["id_usuario"], _user)
+        data = motor_service.aprobar_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", nivel, _user, body.observacion)
         msg = f"Aprobación {nivel} registrada"
     else:
-        data = service.devolver_nivel(db, id_solicitud, nivel, body.observacion or "",
-                                      _user["id_usuario"], _user)
+        data = motor_service.devolver_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", nivel, body.observacion or "", _user)
         msg = f"Devolución de {nivel} registrada"
     return DataItemResponse(message=msg, data=data)
 
@@ -542,7 +537,7 @@ def autorizar(id_solicitud: int, body: TransicionAyudaRequest | None = None,
 def rechazar(id_solicitud: int, body: TransicionAyudaRequest | None = None,
              db: Session = Depends(get_db), _user=Depends(get_current_user)):
     obs = body.observaciones if body else None
-    data = service.rechazar_ayuda(db, id_solicitud, _user["id_usuario"], _user, obs)
+    data = motor_service.rechazar_solicitud(db, id_solicitud, "AYUDA_HUMANITARIA", obs or "", _user)
     return {"success": True, "message": "Expediente rechazado", "data": data}
 
 

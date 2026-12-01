@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from typing import Literal, Optional
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -94,6 +95,9 @@ class NEACreate(BaseModel):
     detalle: list[NEADetalleCreate]
 
 
+TipoEntregaPECOSA = Literal["AYUDA_HUMANITARIA", "INSUMOS_REHABILITACION", "EQUIPAMIENTO_UMEE"]
+
+
 # === PECOSA ===
 class PECOSADetalleCreate(BaseModel):
     id_articulo: int
@@ -105,14 +109,20 @@ class PECOSADetalleCreate(BaseModel):
 class PECOSACreate(BaseModel):
     id_solicitud: Optional[int] = None
     id_solicitud_salida: Optional[int] = None
+    tipo: Optional[TipoEntregaPECOSA] = None
     fecha_salida: date
     nombre_quien_recibe: str
     motivo: Optional[str] = None
     observaciones: Optional[str] = None
+    despachar: bool = False
     detalle: list[PECOSADetalleCreate]
 
 
 # === ENTREGA A BENEFICIARIOS ===
+MetodoVerificacionEntrega = Literal["CI_DIGITAL", "CI_FISICO", "FOTO_CI", "OTRO"]
+FuenteEntrega = Literal["ONLINE", "OFFLINE"]
+
+
 class EntregaBeneficiarioDetalleCreate(BaseModel):
     id_articulo: int
     cantidad: float = Field(gt=0)
@@ -121,14 +131,15 @@ class EntregaBeneficiarioDetalleCreate(BaseModel):
 
 
 class EntregaBeneficiarioCreate(BaseModel):
+    id_entrega: Optional[int] = None
     id_familia: int
-    codigo_familia: str
-    ci_jefe_familia: str
-    nombre_jefe_familia: str
-    metodo_verificacion: str
+    codigo_familia: Optional[str] = None
+    ci_jefe_familia: str = Field(min_length=1, max_length=20)
+    nombre_jefe_familia: str = Field(min_length=1, max_length=150)
+    metodo_verificacion: MetodoVerificacionEntrega = "CI_FISICO"
     id_usuario_entrega: Optional[int] = None
     fecha_hora_entrega: Optional[datetime] = None
-    id_acta_entrega: int
+    id_acta_entrega: Optional[int] = None
     id_documento_lista_firmada: Optional[int] = None
     testigo_nombre: Optional[str] = None
     testigo_ci: Optional[str] = None
@@ -136,3 +147,70 @@ class EntregaBeneficiarioCreate(BaseModel):
     tipo_documento: str = "CI"
     observaciones: Optional[str] = None
     detalle: list[EntregaBeneficiarioDetalleCreate]
+    local_uuid: Optional[UUID] = None
+    fuente: FuenteEntrega = "ONLINE"
+    hora_dispositivo: Optional[datetime] = None
+    lat: Optional[float] = Field(None, ge=-90, le=90)
+    lon: Optional[float] = Field(None, ge=-180, le=180)
+    precision_m: Optional[float] = Field(None, ge=0, le=10000)
+    dispositivo_id: Optional[str] = Field(None, max_length=100)
+
+
+class EntregaSyncLoteCreate(BaseModel):
+    dispositivo_id: Optional[str] = Field(None, max_length=100)
+    entregas: list[EntregaBeneficiarioCreate]
+
+
+# === ACTAS Y OPERACIÓN REHABILITACIÓN ===
+class FirmaActa(BaseModel):
+    nombre: Optional[str] = None
+    ci: Optional[str] = None
+    cargo: Optional[str] = None
+    fecha: Optional[str] = None
+
+
+class ActaEntregaBase(BaseModel):
+    id_documento: Optional[int] = None
+    firmas: Optional[list[FirmaActa]] = None
+    observaciones: Optional[str] = None
+    nombre_recibe: Optional[str] = None
+    cargo_recibe: Optional[str] = None
+    ci_recibe: Optional[str] = None
+    lat: Optional[float] = Field(None, ge=-90, le=90)
+    lon: Optional[float] = Field(None, ge=-180, le=180)
+    hora_dispositivo: Optional[datetime] = None
+
+
+class ActaEntregaMunicipioCreate(ActaEntregaBase):
+    pass
+
+
+class ActaDescargoCreate(ActaEntregaBase):
+    pass
+
+
+class DespacharPECOSARequest(BaseModel):
+    transporte: Optional[str] = None
+    placa: Optional[str] = None
+    responsable: Optional[str] = None
+    observaciones: Optional[str] = None
+
+
+class MaquinariaRehabCreate(BaseModel):
+    id_solicitud: int
+    id_entrega: Optional[int] = None
+    id_insumo_rehabilitacion: Optional[int] = None
+    tipo_maquinaria: Optional[str] = Field(None, max_length=80)
+    placa: Optional[str] = Field(None, max_length=30)
+    operador_nombre: Optional[str] = Field(None, max_length=150)
+    operador_ci: Optional[str] = Field(None, max_length=20)
+    cantidad_horas: float = Field(ge=0)
+    cantidad_dias: Optional[float] = Field(None, ge=0)
+    fecha_desde: Optional[datetime] = None
+    fecha_hasta: Optional[datetime] = None
+    lat: Optional[float] = Field(None, ge=-90, le=90)
+    lon: Optional[float] = Field(None, ge=-180, le=180)
+    fuente: Literal["ONLINE", "OFFLINE"] = "ONLINE"
+    dispositivo_id: Optional[str] = Field(None, max_length=100)
+    local_uuid: Optional[UUID] = None
+    observaciones: Optional[str] = None

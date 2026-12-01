@@ -78,8 +78,15 @@ async def validar_pdf(pdf_firmado_base64: str, contrasenia: str | None = None) -
         body["contrasenia"] = contrasenia
 
     url = f"{settings.AGETIC_BASE_URL.rstrip('/')}/validador/pdf"
-    async with httpx.AsyncClient(timeout=settings.AGETIC_TIMEOUT) as client:
-        response = await client.post(url, json=body)
+    try:
+        async with httpx.AsyncClient(timeout=settings.AGETIC_TIMEOUT) as client:
+            response = await client.post(url, json=body)
+    except httpx.HTTPError as exc:
+        logger.error(f"AGETIC no disponible: {exc}")
+        raise HTTPException(
+            status_code=502,
+            detail="El servicio de validación de AGETIC no está disponible. Intente más tarde.",
+        )
 
     if response.status_code >= 500:
         raise HTTPException(

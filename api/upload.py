@@ -130,11 +130,19 @@ async def save_upload_file(
         subfolder = "reports/general"
 
     upload_dir = Path(settings.UPLOAD_DIR) / subfolder
-    upload_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        upload_dir.mkdir(parents=True, exist_ok=True)
+    except (PermissionError, OSError) as e:
+        raise HTTPException(status_code=403,
+                            detail=f"Sin permisos para crear carpeta de subida: {upload_dir} ({e})")
 
     filepath = upload_dir / filename
-    with open(filepath, "wb") as f:
-        f.write(contents)
+    try:
+        with open(filepath, "wb") as f:
+            f.write(contents)
+    except (PermissionError, OSError) as e:
+        raise HTTPException(status_code=403,
+                            detail=f"Sin permisos para escribir archivo: {filepath} ({e})")
 
     return f"/uploads/{subfolder}/{filename}"
 
@@ -261,11 +269,19 @@ async def save_documento_pdf(
     filename = f"doc_{codigo_ine}_{id_usuario}_{timestamp_short}.pdf"
 
     upload_dir = Path(settings.UPLOAD_DIR) / subfolder
-    upload_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        upload_dir.mkdir(parents=True, exist_ok=True)
+    except (PermissionError, OSError) as e:
+        raise HTTPException(status_code=403,
+                            detail=f"Sin permisos para crear carpeta de subida: {upload_dir} ({e})")
 
     filepath = upload_dir / filename
-    with open(filepath, "wb") as f:
-        f.write(contents)
+    try:
+        with open(filepath, "wb") as f:
+            f.write(contents)
+    except (PermissionError, OSError) as e:
+        raise HTTPException(status_code=403,
+                            detail=f"Sin permisos para escribir archivo: {filepath} ({e})")
 
     return f"/uploads/{subfolder}/{filename}", len(contents), hash_sha256, contents
 

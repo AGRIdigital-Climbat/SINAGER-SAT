@@ -185,6 +185,15 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
                     "cantidad_firmas": 0,
                     "error": exc.detail,
                 }
+            except Exception as exc:
+                resultado_firma = {
+                    "finalizado": False,
+                    "tipoRespuesta": "Error",
+                    "mensaje": f"No se pudo validar la firma: {exc}",
+                    "firmas": [],
+                    "cantidad_firmas": 0,
+                    "error": str(exc),
+                }
         else:
             resultado_firma = {
                 "finalizado": False,

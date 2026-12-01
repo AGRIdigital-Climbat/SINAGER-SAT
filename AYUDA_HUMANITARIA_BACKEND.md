@@ -290,7 +290,11 @@ misma fila. Columnas agregadas en v2.55.0:
 | `observaciones_acta` | Texto del acta |
 
 - Artículos despachados: existente `rida.entrega_detalle` (id_articulo, cantidad, peso_kg, valor_bs).
-- Recepción por familia: existente `rida.entrega_beneficiario` (id_familia, firma_digital, evidencia).
+- Recepción por familia: `rida.entrega_beneficiario` con `local_uuid`,
+  `fuente`, `hora_dispositivo`, lat/lon. La evidencia real se guarda en
+  `rida.entrega_evidencia` (foto `FOTO_ENTREGA` o `FOTO_IDENTIFICACION`) y se
+  vincula a `repositorio.documentos`. `firma_digital` queda como campo legacy; no
+  se exige firma digital del beneficiario.
 
 ### 2.5 Valores derivados (NO son columnas)
 
@@ -541,9 +545,9 @@ backend del paso debe registrar también la fila del motor.
 | `evaluacion`   | 3 (VIDECI Regional), 9 (VIDECI Departamental) | nacional |
 | `determinacion`| 3, 9 | nacional |
 | `autorizacion` | 3, 9 | nacional |
-| `almacen`      | 3, 9 | departamento |
-| `despacho`     | 3, 9 | departamento |
-| `entrega`      | 3, 9 | departamento |
+| `almacen`      | 14, 3, 9 | departamento |
+| `despacho`     | 14, 9 | departamento |
+| `entrega`      | 6, 3, 9 | municipio/departamento |
 | `cierre`       | 3, 9 | nacional |
 
 Además: el `id_usuario` del token debe tener el rol del nivel; el alcance debe
@@ -675,12 +679,12 @@ POST /{id_solicitud}/motor-necesidades → calcula y persiste rida.necesidad (fu
 PUT  /{id_solicitud}/articulos/{id_articulo}  → ajuste manual (cantidad, aprobado); marca fuente='manual'
 POST /{id_solicitud}/autorizar         → aprueba 'autorizacion'
 POST /{id_solicitud}/rechazar          → solicitud RECHAZADA (congela las filas del motor)
-POST /{id_solicitud}/orden-despacho    → genera fila rida.entrega (nro_orden) + aprueba 'almacen'
+POST /{id_solicitud}/orden-despacho    → crea/conserva PECOSA AYUDA_HUMANITARIA (GENERADA) + aprueba 'almacen'
 GET  /{id_solicitud}/orden-despacho    → lee la orden (+ entrega_detalle)
-POST /{id_solicitud}/preparar          → mueve estado_despacho a EN_PREPARACION/PREPARADA
-POST /{id_solicitud}/despachar         → estado_despacho=DESPACHADA + aprueba 'despacho'
-POST /{id_solicitud}/acta-recepcion    → firma/id_documento en entrega + aprueba 'entrega'
-POST /{id_solicitud}/cerrar            → aprueba 'cierre' → solicitud CERRADA
+POST /{id_solicitud}/preparar          → estado_despacho EN_PREPARACION/PREPARADA
+POST /{id_solicitud}/despachar         → descuenta stock con almacenes + aprueba 'despacho'
+POST /{id_solicitud}/acta-recepcion    → crea rida.acta_entrega (opcional), firma/id_documento en entrega + aprueba 'entrega'
+POST /{id_solicitud}/cerrar            → exige al menos una entrega_beneficiario con foto sincronizada; aprueba 'cierre' → CERRADA
 ```
 
 > El nivel `determinacion` se aprueba con `PUT /{id}/aprobacion/determinacion`
@@ -762,10 +766,10 @@ VIDECI devuelve desde `autorizacion`:
 | 4 | `PUT /101/aprobacion/autorizacion {"aprobado":false,"observacion":"Falta informe de daños"}` | `determinacion=observado` (+motivo), `autorizacion=espera_correccion`, badge `OBSERVADA` |
 | 5 | `PUT /101/aprobacion/determinacion {"aprobado":true}` (corrige y reaprueba) | `determinacion=aprobado`, `autorizacion=pendiente`, badge `AUTORIZADA` |
 | 6 | `PUT /101/aprobacion/autorizacion {"aprobado":true}` | `autorizacion=aprobado`, badge `EN_PREPARACION` |
-| 7 | `POST /101/orden-despacho` | orden `OD-…` creada, `almacen=aprobado`, badge `DESPACHADA` |
-| 8 | `POST /101/despachar` | `despacho=aprobado` |
-| 9 | `POST /101/acta-recepcion` | `entrega=aprobado`, badge `ENTREGADA` |
-| 10 | `POST /101/cerrar` | `cierre=aprobado`, badge `CERRADA` |
+| 7 | `POST /101/orden-despacho` | PECOSA `GENERADA` creada/conservada, `almacen=aprobado`, badge `DESPACHO` |
+| 8 | `POST /101/despachar` | stock descontado, PECOSA `DESPACHADA`, `despacho=aprobado` |
+| 9 | `POST /101/acta-recepcion` o `POST /almacenes/salidas/{id}/entregar-beneficiario` + evidencia | `entrega=aprobado`, badge `CIERRE` |
+| 10 | `POST /101/cerrar` | exige entrega/foto; `cierre=aprobado`, badge `CERRADA` |
 
 > El **badge** siempre sale de la regla 3, nunca de una columna.
 

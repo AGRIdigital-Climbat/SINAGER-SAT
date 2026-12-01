@@ -14,7 +14,7 @@ cat_articulo  ←── necesidad (cantidad, prioridad, estado)
                         ├── id_familia    → necesidad de una familia
                         └── id_formulario → necesidad de la localidad
 
-cat_tipo_rehabilitacion (5 tipos) ── 1:N ── cat_insumo_rehabilitacion (25 insumos)
+cat_tipo_rehabilitacion (5 tipos) ── 1:N ── cat_insumo_rehabilitacion (24 insumos/servicios)
 ```
 
 **Categorías activas (v2.35.0):**
@@ -52,7 +52,7 @@ cat_tipo_rehabilitacion (5 tipos) ── 1:N ── cat_insumo_rehabilitacion (2
 | `/cat-articulos/{id}` | GET / PUT / DELETE | |
 | `/cat-tipos-rehabilitacion` | GET / POST | 5 tipos de rehabilitación |
 | `/cat-tipos-rehabilitacion/{id}` | GET / PUT / DELETE | Borrado lógico (`activo=false`) |
-| `/cat-insumos-rehabilitacion` | GET / POST | 25 insumos/servicios |
+| `/cat-insumos-rehabilitacion` | GET / POST | 24 insumos/servicios; v2.78.0 añade `id_articulo` nullable y `es_stock` para separar insumos de maquinaria |
 | `/cat-insumos-rehabilitacion/{id}` | GET / PUT / DELETE | Borrado lógico |
 
 ```bash

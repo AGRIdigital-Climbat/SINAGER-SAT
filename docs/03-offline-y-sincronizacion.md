@@ -16,6 +16,8 @@ El sistema está diseñado **offline-first**: la app móvil trabaja sin red y lu
 | `id_integrante_off` | Integrantes RIDA | VARCHAR en `rida.integrante` | `database/migrations/v2.20.0` |
 | `id_ubicacion_off` | Ubicaciones RIDA | VARCHAR en `rida.ubicacion_familia` | `database/migrations/v2.21.0` |
 | `id_necesidad_off` | Necesidades RIDA | VARCHAR en `rida.necesidad` | `database/migrations/v2.23.0` |
+| `local_uuid` | Entrega por familia RIDA | UUID en `rida.entrega_beneficiario` | v2.77.0; clave de upsert offline |
+| `local_uuid_evidencia` | Evidencia de entrega | UUID en `rida.entrega_evidencia` | v2.77.0; clave de subida idempotente |
 | `id_off` | Tablas transaccionales SINB | `VARCHAR(36)` + índice parcial | `database/migrations/v2.26.0_sinb_id_off.sql` |
 
 El servidor **nunca genera** estos identificadores: solo los recibe y resuelve. El formulario RIDA se identifica por `id_edan_localidad` (UNIQUE en `rida.formulario_rida`).
@@ -37,6 +39,9 @@ El servidor **nunca genera** estos identificadores: solo los recibe y resuelve. 
 |---|---|---|
 | `POST /api/v2/rida/empadronamiento/sync` | `api/rida/router.py:572` | Lote de **formularios, familias, integrantes y ubicaciones** |
 | `POST /api/v2/rida/necesidades/sync` | `api/rida/necesidades/router.py:391` | Lote de **necesidades** |
+| `GET /api/v2/almacenes/entregas/sync/pull` | `api/almacenes/router.py` | PECOSAs despachadas con pendientes por familia |
+| `POST /api/v2/almacenes/entregas/sync/push` | `api/almacenes/router.py` | Lote de entregas por familia idempotente por `local_uuid` |
+| `POST /api/v2/almacenes/evidencias/offline` | `api/almacenes/router.py` | Subida de evidencia por archivo, idempotente por `local_uuid_evidencia` |
 
 **Payload de empadronamiento** (`EmpadronamientoSyncIn`, `api/rida/schemas.py:213`):
 
@@ -76,6 +81,58 @@ Respuesta:
 **Payload de necesidades** (`SyncNecesidadesIn`, `api/rida/necesidades/schemas.py:131-146`): lista de `{id_necesidad_off, id_familia_off, id_articulo, id_categoria_ayuda, cantidad, prioridad, estado}`; se resuelven los vínculos por `*_off` (`api/rida/necesidades/service.py:391-460`).
 
 **Requisito:** `require_rol(1, 2, 6, 7)` (`ROLES_ESCRITURA`, `api/rida/router.py:26`).
+
+#### Entregas por familia y evidencia offline (v2.77.0)
+
+`POST /api/v2/almacenes/entregas/sync/push` recibe un lote:
+
+```json
+{
+  "dispositivo_id": "MUNO-TEST-1",
+  "entregas": [{
+    "id_entrega": 4,
+    "id_familia": 35,
+    "codigo_familia": "seed15-fam-7",
+    "ci_jefe_familia": "4455667",
+    "nombre_jefe_familia": "Natividad Choque",
+    "metodo_verificacion": "CI_FISICO",
+    "local_uuid": "b80a4947-6272-4909-a8f2-c79100f19a5c",
+    "hora_dispositivo": "2026-11-28T04:00:00",
+    "lat": -16.5,
+    "lon": -68.15,
+    "precision_m": 8,
+    "detalle": [{"id_articulo": 15, "cantidad": 1}]
+  }]
+}
+```
+
+Reglas:
+
+- `local_uuid` es la clave idempotente de la entrega por familia.
+- La familia debe pertenecer al evento de la solicitud asociada a la PECOSA.
+- El CI debe coincidir con un integrante registrado de la familia.
+- `codigo_familia`, si viene, se valida contra `id_familia_off`, `uuid_familia` o
+  `FAM-<id_familia>`.
+- La respuesta es por ítem: `creados`, `existentes`, `evidencias_vinculadas` y
+  `errores[]`.
+
+`POST /api/v2/almacenes/evidencias/offline` usa multipart:
+
+- `archivo`: JPG/PNG/WEBP/HEIC/AVIF/PDF ≤ 10 MB.
+- `tipo_evidencia`: para cierre AH basta una `FOTO_ENTREGA` o
+  `FOTO_IDENTIFICACION`.
+- `local_uuid_evidencia`: clave idempotente de la evidencia.
+- `local_uuid_entrega`: UUID de la entrega sincronizada o por sincronizar.
+- `lat`, `lon`, `precision_m`, `hora_dispositivo`: obligatorios para fotos.
+- `dispositivo_id`: opcional, para trazabilidad.
+
+La evidencia se guarda en `rida.entrega_evidencia` y se vincula a
+`repositorio.documentos`. Si la entrega aún no está sincronizada, la evidencia
+queda `PENDIENTE` y se marca `SINCRONIZADO` cuando llega el `local_uuid_entrega`
+correspondiente.
+
+**Firma digital de beneficiarios:** no se exige. La firma digital es solo para
+documentos subidos; las firmas del acta son declarativas.
 
 ### 2.2 EDAN
 
@@ -132,6 +189,12 @@ sequenceDiagram
     M->>M: reenlaza ids off → server
     M->>S: POST /rida/necesidades/sync (lote)
     S-->>M: {necesidades, errores}
+    M->>S: GET /almacenes/entregas/sync/pull
+    S-->>M: PECOSAs despachadas + pendientes
+    M->>S: POST /almacenes/entregas/sync/push (local_uuid)
+    S-->>M: {creados, existentes, errores}
+    M->>S: POST /almacenes/evidencias/offline (multipart)
+    S-->>M: evidencia idempotente por local_uuid_evidencia
     Note over M: Si hay conflictos:<br/>se muestra la versión del servidor
 ```
 

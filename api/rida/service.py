@@ -156,12 +156,11 @@ LEFT JOIN edan.tipo_localidad tl ON tl.id_tipo_localidad = el.id_tipo_localidad
 LEFT JOIN shared.municipio m ON m.id = el.id_municipio
 LEFT JOIN shared.departamento d ON d.id = el.id_departamento
 LEFT JOIN edan.edan e ON e.id_edan = f.id_edan
-LEFT JOIN rida.cat_estado_formulario ef ON ef.id_estado_formulario = f.id_estado
 """
 
 SQL_FORMULARIO = """
 SELECT f.id_formulario, f.id_edan_localidad, f.id_edan, f.id_usuario,
-       f.id_estado, f.id_evento_rida, f.fecha_creacion, f.fecha_modificacion,
+       f.id_evento_rida, f.fecha_creacion, f.fecha_modificacion,
        el.localidad AS localidad_nombre, el.id_municipio, el.id_departamento,
        el.id_tipo_localidad, tl.nombre AS tipo_localidad_nombre,
        el.grup_poblacion AS imp_poblacion, el.grup_salud AS imp_salud,
@@ -177,7 +176,6 @@ SELECT f.id_formulario, f.id_edan_localidad, f.id_edan, f.id_usuario,
        e.codigo_edan, e.id_estado AS edan_id_estado,
        ev.id_estado AS evento_id_estado,
        ce.codigo AS evento_codigo, ce.nombre AS evento_nombre,
-       ef.codigo AS estado_codigo, ef.nombre AS estado_nombre,
        (SELECT COUNT(*) FROM rida.familia fa
          WHERE fa.id_formulario = f.id_formulario) AS n_familias,
        (SELECT COUNT(*) FROM rida.familia fa
@@ -279,9 +277,6 @@ def listar_formularios(db: Session, user: dict, f: dict | None = None,
     if f.get("id_edan_localidad"):
         conds.append("f.id_edan_localidad = :id_edan_localidad")
         params["id_edan_localidad"] = f["id_edan_localidad"]
-    if f.get("id_estado"):
-        conds.append("f.id_estado = :id_estado")
-        params["id_estado"] = f["id_estado"]
     if f.get("id_usuario"):
         conds.append("f.id_usuario = :id_usuario")
         params["id_usuario"] = f["id_usuario"]
@@ -359,14 +354,13 @@ def crear_formulario(db: Session, data: dict, uid: int) -> dict:
     if existe:
         raise HTTPException(status_code=400, detail="La localidad ya tiene un formulario de empadronamiento")
 
-    est = data.get("id_estado") or 1
     result = _row(
         db,
-        """INSERT INTO rida.formulario_rida (id_edan_localidad, id_edan, id_usuario, id_estado)
-           VALUES (:id_localidad, :id_edan, :uid, :estado)
+        """INSERT INTO rida.formulario_rida (id_edan_localidad, id_edan, id_usuario)
+           VALUES (:id_localidad, :id_edan, :uid)
            RETURNING id_formulario""",
         {"id_localidad": id_localidad, "id_edan": id_edan,
-         "uid": uid, "estado": est},
+         "uid": uid},
     )
     db.commit()
     return get_formulario(db, result["id_formulario"])
@@ -388,9 +382,6 @@ def actualizar_formulario(db: Session, id_formulario: int, data: dict) -> dict |
             raise HTTPException(status_code=400, detail="El EDAN no está aprobado")
         fields.append("id_edan = :id_edan")
         params["id_edan"] = int(data["id_edan"])
-    if "id_estado" in data and data["id_estado"] is not None:
-        fields.append("id_estado = :id_estado")
-        params["id_estado"] = data["id_estado"]
     if fields:
         db.execute(text(f"UPDATE rida.formulario_rida SET {', '.join(fields)}, fecha_modificacion = NOW() WHERE id_formulario = :id"),
                    params)
@@ -434,9 +425,6 @@ def mis_formularios(db: Session, user: dict, f: dict | None = None,
     if f.get("id_edan_localidad"):
         conds.append("f.id_edan_localidad = :id_edan_localidad")
         params["id_edan_localidad"] = f["id_edan_localidad"]
-    if f.get("id_estado"):
-        conds.append("f.id_estado = :id_estado")
-        params["id_estado"] = f["id_estado"]
 
     rol = user.get("id_rol")
     if rol in ROLES_PROPIOS:
@@ -1001,10 +989,6 @@ def catalogo_albergues(db: Session):
     return [dict(r) for r in rows]
 
 
-def catalogo_estados_formulario(db: Session):
-    rows = _rows(db, "SELECT id_estado_formulario, codigo, nombre, descripcion, orden, activo "
-                     "FROM rida.cat_estado_formulario ORDER BY orden, id_estado_formulario", {})
-    return [dict(r) for r in rows]
 
 
 def catalogo_parentescos(db: Session):
@@ -1182,11 +1166,10 @@ LEFT JOIN usuarios.usuario uu ON uu.id_usuario = e.id_usuario_ugr
 
 SQL_LOCALIDAD_EVENTO = """
 SELECT f.id_formulario, f.id_edan_localidad, f.id_edan, f.id_usuario,
-       f.id_estado, f.id_evento_rida, f.fecha_creacion, f.fecha_modificacion,
+       f.id_evento_rida, f.fecha_creacion, f.fecha_modificacion,
        el.localidad AS localidad, el.id_departamento, el.id_municipio,
        el.id_tipo_localidad, tl.nombre AS tipo_localidad_nombre,
        d.nombre AS departamento_nombre, m.nombre AS municipio_nombre,
-       ef.codigo AS estado_codigo, ef.nombre AS estado_nombre,
        fa.count AS n_familias,
        (SELECT COUNT(*) FROM rida.integrante i
           JOIN rida.familia f2 ON f2.id_familia = i.id_familia
@@ -1200,7 +1183,6 @@ LEFT JOIN rida.formulario_rida f ON f.id_edan_localidad = el.id_edan_localidad
 LEFT JOIN edan.tipo_localidad tl ON tl.id_tipo_localidad = el.id_tipo_localidad
 LEFT JOIN shared.departamento d ON d.id = el.id_departamento
 LEFT JOIN shared.municipio m ON m.id = el.id_municipio
-LEFT JOIN rida.cat_estado_formulario ef ON ef.id_estado_formulario = f.id_estado
 LEFT JOIN LATERAL (
     SELECT COUNT(*) AS count FROM rida.familia fa
     WHERE fa.id_formulario = f.id_formulario
@@ -1395,8 +1377,7 @@ SELECT el.id_edan_localidad, el.localidad,
        el.id_tipo_localidad,
        tl.nombre AS tipo_localidad_nombre,
        ele.nombre AS estado_localidad_nombre,
-       f.id_formulario, f.id_estado, f.fecha_creacion, f.id_usuario,
-       ef.codigo AS estado_codigo, ef.nombre AS estado_nombre,
+       f.id_formulario, f.fecha_creacion, f.id_usuario,
        u.nombre AS usuario_nombre, u.usuario AS usuario_login
 FROM rida.evento_rida ev
 JOIN edan.edan_localidades el ON el.id_edan = ev.id_edan
@@ -1404,7 +1385,6 @@ LEFT JOIN edan.tipo_localidad tl ON tl.id_tipo_localidad = el.id_tipo_localidad
 LEFT JOIN edan.edan_localidades_estado ele
        ON ele.id_edan_localidad_estado = el.id_edan_localidad_estado
 LEFT JOIN rida.formulario_rida f ON f.id_edan_localidad = el.id_edan_localidad
-LEFT JOIN rida.cat_estado_formulario ef ON ef.id_estado_formulario = f.id_estado
 LEFT JOIN usuarios.usuario u ON u.id_usuario = f.id_usuario
 WHERE ev.id_evento_rida = :id
 ORDER BY el.id_edan_localidad
@@ -1671,12 +1651,9 @@ def _localidades_reporte(db: Session, id_evento: int) -> list[dict]:
             SELECT f.id_edan_localidad, NULL AS localidad,
                    NULL AS id_tipo_localidad,
                    NULL AS tipo_localidad_nombre, NULL AS estado_localidad_nombre,
-                   f.id_formulario, f.id_estado, f.fecha_creacion, f.id_usuario,
-                   ef.codigo AS estado_codigo, ef.nombre AS estado_nombre,
+                   f.id_formulario, f.fecha_creacion, f.id_usuario,
                    u.nombre AS usuario_nombre, u.usuario AS usuario_login
             FROM rida.formulario_rida f
-            LEFT JOIN rida.cat_estado_formulario ef
-                   ON ef.id_estado_formulario = f.id_estado
             LEFT JOIN usuarios.usuario u ON u.id_usuario = f.id_usuario
             WHERE f.id_formulario IN ({in_falt})
             ORDER BY f.id_formulario
@@ -1771,11 +1748,7 @@ def get_evento_reporte(db: Session, identificador, user: dict | None = None) -> 
                 "estado_localidad": loc["estado_localidad_nombre"],
             },
             "id_formulario": fid,
-            "estado_formulario": (
-                {"id_estado": loc["id_estado"],
-                 "codigo": loc["estado_codigo"], "nombre": loc["estado_nombre"]}
-                if fid else None
-            ),
+            "estado_formulario": None,
             "fecha_creacion": loc["fecha_creacion"],
             "levantado_por": (
                 {"id_usuario": loc["id_usuario"], "nombre": loc["usuario_nombre"],
@@ -2075,10 +2048,10 @@ def habilitar_evento(db: Session, id_edan: int, uid: int) -> dict:
         )
         if not exists:
             db.execute(
-                text("""INSERT INTO rida.formulario_rida (id_edan_localidad, id_edan, id_usuario, id_estado, id_evento_rida)
-                        VALUES (:id_loc, :id_edan, :uid, :id_estado, :id_evento)"""),
+                text("""INSERT INTO rida.formulario_rida (id_edan_localidad, id_edan, id_usuario, id_evento_rida)
+                        VALUES (:id_loc, :id_edan, :uid, :id_evento)"""),
                 {"id_loc": loc["id_edan_localidad"], "id_edan": int(id_edan), "uid": uid,
-                 "id_estado": 1, "id_evento": id_evento},
+                 "id_evento": id_evento},
             )
         else:
             db.execute(

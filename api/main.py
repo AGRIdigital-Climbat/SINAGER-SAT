@@ -23,13 +23,20 @@ from .rida.router import router as rida_empadronamiento_router
 from .rida.router_eventos import router as rida_eventos_router
 from .rida.necesidades import necesidades_router
 from .rida.solicitudes import solicitudes_router
+from .rida.procesos.router import router as rida_procesos_router
+from .rida.donantes.router import router as rida_donantes_router
+from .rida.apoyos_externos.router import router as rida_apoyos_externos_router
 from .ayuda_humanitaria import ayuda_humanitaria_router
+from .ayuda_humanitaria.motor_router import router as ayuda_humanitaria_motor_router
 from .umee import umee_router
+from .respuesta_inmediata.router import router as respuesta_inmediata_router
+from .rehabilitacion_insumos.router import router as rehabilitacion_insumos_router
 from .sinb.router_v2 import router as sinb_router
 from .sinb.router_ndvi import router as ndvi_router
 from .motor_ia.router import router as motor_ia_router
 from .publico.router import router as publico_router
 from .ond.router import router as ond_router
+from .almacenes.router import router as almacenes_router
 from .audit import AuditMiddleware
 
 TAGS_METADATA_V1 = [
@@ -68,6 +75,7 @@ TAGS_METADATA_V1 = [
     {"name": "Repositorio > Catálogo",    "description": "Tipos de documento PDF admitidos por el repositorio"},
     {"name": "Repositorio > Documentos",  "description": "Gestión de documentos PDF vinculados a EDAN: subir, listar, filtrar por metadata estructurada, buscar por nombre, descargar y eliminar."},
     {"name": "RIDA > Solicitudes",        "description": "Gestión de solicitudes de ayuda/rehabilitación: creación desde formulario, checklist de requisitos, carga de documentos por requisito, flujo de aprobaciones (UGR, Alcalde, DGR, VIDECID, Dirección)."},
+    {"name": "RIDA > Procesos (bandeja)", "description": "Bandeja unificada de los 3 motores RIDA, pendientes por rol y seguimiento tipo DHL/FedEx con bitácora enriquecida."},
 ]
 
 V1_ROUTERS = [
@@ -103,13 +111,20 @@ V2_ROUTERS = [
     ("rida_eventos", rida_eventos_router),
     ("rida_necesidades", necesidades_router),
     ("rida_solicitudes", solicitudes_router),
+    ("rida_procesos", rida_procesos_router),
+    ("rida_donantes", rida_donantes_router),
+    ("rida_apoyos_externos", rida_apoyos_externos_router),
     ("ayuda_humanitaria", ayuda_humanitaria_router),
+    ("ayuda_humanitaria_motor", ayuda_humanitaria_motor_router),
+    ("respuesta_inmediata", respuesta_inmediata_router),
+    ("rehabilitacion_insumos", rehabilitacion_insumos_router),
     ("umee", umee_router),
     ("sinb", sinb_router),
     ("sinb_ndvi", ndvi_router),
     ("motor_ia", motor_ia_router),
     ("publico", publico_router),
     ("ond", ond_router),
+    ("almacenes", almacenes_router),
 ]
 
 app = FastAPI(

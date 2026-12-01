@@ -37,6 +37,26 @@ qué reglas aplica el servidor automáticamente y qué contrato expone la API.
 >
 > Migración: `database/migrations/v2.60.0_motor_siete_niveles.sql` (idempotente,
 > aplicada 2×).
+>
+> **v2.76.0 — Rehabilitación e insumos usa DGPR.** En el motor híbrido que lee
+> `rida.workflow_nivel`, la cadena de `REHABILITACION_INSUMOS` quedó como
+> `validacion → viceministro → dgpr → revision → suministro → despacho → entrega →
+> descargo`. El nivel `dgpr` corresponde al rol **19 DGPR** (RIDA:CREATE/READ/UPDATE).
+> El flujo canónico legado descrito abajo mantiene `dgea`/rol 16 por compatibilidad
+> histórica; para rehabilitación no debe esperarse `dgea`.
+>
+> **v2.77.0 — Cierre AH con evidencia foto.** `POST /api/v2/ayuda-humanitaria/expedientes/{id}/cerrar`
+> exige al menos una `entrega_beneficiario` con una foto (`FOTO_ENTREGA` o
+> `FOTO_IDENTIFICACION`) sincronizada con lat/lon/hora. El acta y las firmas son
+> opcionales; no se exige firma digital del beneficiario. `id_acta_entrega` en la
+> entrega es nullable y se rellena si luego se registra un acta.
+>
+> **v2.79.0 — Operatividad AH/UMEE/Rehab.** La PECOSA nace `GENERADA` y el stock
+> se descuenta al llamar `POST /almacenes/salidas/{id_entrega}/despachar`. UMEE
+> tiene `POST /rida/umee/expedientes/{id}/enviar` para entrar a
+> `RESPUESTA_INMEDIATA`. Rehabilitación tiene operación propia: PECOSA,
+> maquinaria simple, entrega municipio y descargo. Los `gate_code` se validan en
+> el motor para niveles críticos, con bypass de roles 1/2.
 
 ---
 

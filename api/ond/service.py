@@ -1099,3 +1099,942 @@ def cortes(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, 
         {page}
     """, qp)
     return rows, int(total)
+
+
+def _rida_where(f: dict | None = None, incluir_historico: bool = False, alias: str = "s"):
+    f = f or {}
+    conds = [f"{alias}.id_evento_rida IS NOT NULL"]
+    params = {}
+    if not incluir_historico:
+        conds.append(f"EXISTS (SELECT 1 FROM rida.evento_rida ev JOIN edan.edan ed ON ed.id_edan = ev.id_edan WHERE ev.id_evento_rida = {alias}.id_evento_rida AND ed.id_estado = 3)")
+    if f.get("id_departamento") is not None:
+        conds.append(f"{alias}.id_departamento = :id_departamento")
+        params["id_departamento"] = f["id_departamento"]
+    if f.get("id_municipio") is not None:
+        conds.append(f"{alias}.id_municipio = :id_municipio")
+        params["id_municipio"] = f["id_municipio"]
+    if f.get("id_modalidad") is not None:
+        conds.append(f"{alias}.id_modalidad = :id_modalidad")
+        params["id_modalidad"] = f["id_modalidad"]
+    if f.get("motor") is not None:
+        conds.append("EXISTS (SELECT 1 FROM rida.workflow_definicion wd WHERE wd.id_modalidad = {}.id_modalidad AND wd.codigo = :motor)".format(alias))
+        params["motor"] = f["motor"]
+    if f.get("etapa") is not None:
+        conds.append(f"{alias}.etapa = :etapa")
+        params["etapa"] = f["etapa"]
+    if f.get("id_tipo_evento") is not None:
+        conds.append("ed.id_tipo_evento = :id_tipo_evento")
+        params["id_tipo_evento"] = f["id_tipo_evento"]
+    if f.get("desde"):
+        conds.append("ed.fecha_evento >= :desde")
+        params["desde"] = f["desde"]
+    if f.get("hasta"):
+        conds.append("ed.fecha_evento <= :hasta")
+        params["hasta"] = f["hasta"]
+    return " AND ".join(conds), params
+
+
+def rida_kpi(db: Session, f: dict | None = None, incluir_historico: bool = False):
+    f = f or {}
+    where, params = _rida_where(f, incluir_historico=incluir_historico, alias="s")
+
+    base = _rows(db, f"""
+        SELECT
+            COUNT(DISTINCT ev.id_evento_rida) AS eventos_rida,
+            COUNT(DISTINCT s.id_solicitud) AS solicitudes,
+            COUNT(DISTINCT s.id_municipio) AS municipios,
+            COUNT(DISTINCT s.id_departamento) AS departamentos
+        FROM rida.solicitud s
+        LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        WHERE {where}
+    """, params)
+    b = base[0] if base else {}
+
+    por_etapa = _rows(db, f"""
+        SELECT s.etapa, COUNT(*) AS cantidad
+        FROM rida.solicitud s
+        LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        WHERE {where}
+        GROUP BY s.etapa ORDER BY s.etapa
+    """, params)
+
+    por_modalidad = _rows(db, f"""
+        SELECT mod.codigo AS motor, mod.nombre AS modalidad, COUNT(*) AS cantidad
+        FROM rida.solicitud s
+        LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        WHERE {where}
+        GROUP BY mod.codigo, mod.nombre ORDER BY mod.codigo
+    """, params)
+
+    familias_registradas = _scalar(db, f"""
+        SELECT COUNT(DISTINCT f.id_familia)
+        FROM rida.familia f
+        JOIN rida.formulario_rida fr ON fr.id_formulario = f.id_formulario
+        WHERE fr.id_evento_rida IN (
+            SELECT DISTINCT s.id_evento_rida
+            FROM rida.solicitud s
+            LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+            LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+            LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+            WHERE {where}
+        )
+    """, params) or 0
+
+    conds_entrega = [f"e.id_solicitud IN (SELECT s.id_solicitud FROM rida.solicitud s LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad WHERE {where})"]
+    where_entrega = " AND ".join(conds_entrega)
+    entregas = _scalar(db, f"SELECT COUNT(DISTINCT e.id_entrega) FROM rida.entrega e WHERE {where_entrega}", params) or 0
+    peso_valor = _rows(db, f"""
+        SELECT COALESCE(SUM(edet.peso_kg),0) AS peso_kg, COALESCE(SUM(edet.valor_bs),0) AS valor_bs
+        FROM rida.entrega_detalle edet
+        JOIN rida.entrega e ON e.id_entrega = edet.id_entrega
+        WHERE {where_entrega}
+    """, params)
+    pv = peso_valor[0] if peso_valor else {}
+
+    familias_atendidas = _scalar(db, f"""
+        SELECT COUNT(DISTINCT eb.id_familia)
+        FROM rida.entrega_beneficiario eb
+        JOIN rida.entrega e ON e.id_entrega = eb.id_entrega
+        WHERE {where_entrega}
+    """, params) or 0
+
+    solicitud_ids_where = f"""
+        SELECT s.id_solicitud
+        FROM rida.solicitud s
+        LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        WHERE {where}
+    """
+    evidencia = _rows(db, f"""
+        SELECT COUNT(*) AS entregas_familia,
+               COUNT(*) FILTER (WHERE cumple_evidencia) AS entregas_con_evidencia,
+               COUNT(*) FILTER (WHERE NOT cumple_evidencia) AS entregas_sin_evidencia,
+               COUNT(*) FILTER (WHERE fuente = 'OFFLINE') AS entregas_offline,
+               COUNT(*) FILTER (WHERE tipo_entrega = 'AYUDA_HUMANITARIA') AS entregas_ayuda,
+               COUNT(*) FILTER (WHERE tipo_entrega = 'INSUMOS_REHABILITACION') AS entregas_rehabilitacion,
+               COUNT(*) FILTER (WHERE id_acta_entrega IS NOT NULL) AS entregas_con_acta
+        FROM rida.v_entrega_evidencia_cumplimiento
+        WHERE id_solicitud IN ({solicitud_ids_where})
+    """, params)
+    ev = evidencia[0] if evidencia else {}
+    evidencias_pendientes = _scalar(db, f"""
+        SELECT COUNT(*)
+        FROM rida.entrega_evidencia
+        WHERE id_solicitud IN ({solicitud_ids_where.replace('s.id_solicitud', 'e.id_solicitud')})
+    """, params) if False else _scalar(db, f"""
+        SELECT COUNT(*)
+        FROM rida.entrega_evidencia ee
+        WHERE ee.sync_status IN ('PENDIENTE', 'SUBIENDO', 'ERROR')
+          AND ee.id_entrega IN (SELECT e.id_entrega FROM rida.entrega e WHERE {where_entrega})
+    """, params) or 0
+    pecosas_rehab = _scalar(db, f"""
+        SELECT COUNT(*)
+        FROM rida.entrega e
+        WHERE {where_entrega} AND e.tipo = 'INSUMOS_REHABILITACION'
+    """, params) or 0
+
+    stock_params = {"id_departamento": f.get("id_departamento"), "id_municipio": f.get("id_municipio")}
+    stock = _scalar(db, """
+        SELECT COALESCE(SUM(st.cantidad_disponible),0)
+        FROM rida.almacen_stock st
+        JOIN rida.almacen a ON a.id_almacen = st.id_almacen
+        WHERE (:id_departamento IS NULL OR a.id_departamento = :id_departamento)
+          AND (:id_municipio IS NULL OR a.id_municipio = :id_municipio)
+    """, stock_params) or 0
+
+    procesos = _rows(db, f"""
+        SELECT s.etapa, COUNT(*) AS cantidad
+        FROM rida.solicitud s
+        LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        WHERE {where}
+        GROUP BY s.etapa ORDER BY s.etapa
+    """, params)
+
+    return {
+        "eventos_rida": int(b.get("eventos_rida") or 0),
+        "solicitudes": int(b.get("solicitudes") or 0),
+        "municipios": int(b.get("municipios") or 0),
+        "departamentos": int(b.get("departamentos") or 0),
+        "familias_registradas": int(familias_registradas),
+        "familias_atendidas": int(familias_atendidas),
+        "entregas": int(entregas),
+        "peso_kg": float(pv.get("peso_kg") or 0),
+        "toneladas": float(pv.get("peso_kg") or 0) / 1000.0,
+        "valor_bs": float(pv.get("valor_bs") or 0),
+        "stock_disponible": float(stock),
+        "entregas_familia": int(ev.get("entregas_familia") or 0),
+        "entregas_con_evidencia": int(ev.get("entregas_con_evidencia") or 0),
+        "entregas_sin_evidencia": int(ev.get("entregas_sin_evidencia") or 0),
+        "entregas_offline": int(ev.get("entregas_offline") or 0),
+        "entregas_con_acta": int(ev.get("entregas_con_acta") or 0),
+        "evidencias_pendientes_sync": int(evidencias_pendientes),
+        "pecosas_rehabilitacion": int(pecosas_rehab),
+        "por_etapa": por_etapa,
+        "por_modalidad": por_modalidad,
+        "procesos_por_etapa": procesos,
+    }
+
+
+def rida_solicitudes(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False, incluir_historico: bool = False):
+    f = f or {}
+    where, params = _rida_where(f, incluir_historico=incluir_historico, alias="s")
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qp = {**params, "limit": limit, "skip": skip} if not todos else params
+    total = _scalar(db, f"""
+        SELECT COUNT(*) FROM rida.solicitud s
+        LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        WHERE {where}
+    """, params) or 0
+
+    rows = _rows(db, f"""
+        SELECT s.id_solicitud, s.id_evento_rida, ev.codigo AS codigo_rida, s.id_modalidad,
+               mod.codigo AS modalidad_codigo, mod.nombre AS modalidad, s.etapa,
+               s.id_municipio, mun.nombre AS municipio_nombre, mun.codigo_ine AS municipio_codigo_ine,
+               s.id_departamento, dep.nombre AS departamento_nombre, dep.codigo_ine AS departamento_codigo_ine,
+               s.fecha_inicio, s.fecha_cierre, s.observaciones,
+               (SELECT COUNT(*) FROM rida.solicitud_documento sd WHERE sd.id_solicitud = s.id_solicitud) AS documentos
+        FROM rida.solicitud s
+        LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        LEFT JOIN shared.municipio mun ON mun.id = s.id_municipio
+        LEFT JOIN shared.departamento dep ON dep.id = s.id_departamento
+        WHERE {where}
+        ORDER BY s.id_solicitud DESC
+        {page}
+    """, qp)
+
+    from ..motor_aprobacion import service as _ms
+    for r in rows:
+        r["motor"] = _ms.motor_code_por_modalidad(r["id_modalidad"])
+        r["departamento"] = {
+            "id": r.get("id_departamento"),
+            "codigo_ine": r.get("departamento_codigo_ine"),
+            "nombre": r.get("departamento_nombre"),
+        } if r.get("id_departamento") else r.get("departamento_nombre")
+        r["municipio"] = {
+            "id": r.get("id_municipio"),
+            "codigo_ine": r.get("municipio_codigo_ine"),
+            "nombre": r.get("municipio_nombre"),
+        } if r.get("id_municipio") else r.get("municipio_nombre")
+        r["estado_global"] = _ms.estado_global_proceso(db, r["id_solicitud"], r.get("motor"), r.get("etapa"))
+        r["direccion"] = "Dirección General de Emergencias y Auxilio" if r.get("motor") in ("AYUDA_HUMANITARIA", "RESPUESTA_INMEDIATA") else ("Dirección General de Prevención y Reconstrucción" if r.get("motor") in ("REHABILITACION_INSUMOS", "REHABILITACION_RECONSTRUCCION") else r.get("modalidad"))
+    return rows, int(total)
+
+
+def rida_procesos(db: Session, f: dict | None = None, incluir_historico: bool = False):
+    rows, _ = rida_solicitudes(db, f, limit=10000, skip=0, todos=True, incluir_historico=incluir_historico)
+    grouped = {}
+    for r in rows:
+        key = (r.get("motor"), r.get("etapa"), r.get("estado_global"))
+        g = grouped.setdefault(key, {"motor": key[0], "etapa": key[1], "estado_global": key[2], "cantidad": 0})
+        g["cantidad"] += 1
+    return sorted(grouped.values(), key=lambda x: (str(x["motor"]), str(x["etapa"]), str(x["estado_global"])))
+
+
+def rida_stock(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+    f = f or {}
+    conds = ["1=1"]
+    params = {}
+    if f.get("id_almacen") is not None:
+        conds.append("st.id_almacen = :id_almacen")
+        params["id_almacen"] = f["id_almacen"]
+    if f.get("id_articulo") is not None:
+        conds.append("st.id_articulo = :id_articulo")
+        params["id_articulo"] = f["id_articulo"]
+    if f.get("id_departamento") is not None:
+        conds.append("a.id_departamento = :id_departamento")
+        params["id_departamento"] = f["id_departamento"]
+    if f.get("id_municipio") is not None:
+        conds.append("a.id_municipio = :id_municipio")
+        params["id_municipio"] = f["id_municipio"]
+    where = " AND ".join(conds)
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qp = {**params, "limit": limit, "skip": skip} if not todos else params
+    total = _scalar(db, f"""
+        SELECT COUNT(*) FROM rida.almacen_stock st
+        JOIN rida.almacen a ON a.id_almacen = st.id_almacen
+        WHERE {where}
+    """, params) or 0
+    rows = _rows(db, f"""
+        SELECT st.id_stock, st.id_almacen, a.codigo AS almacen_codigo, a.nombre AS almacen_nombre,
+               a.id_departamento, a.id_municipio, st.id_articulo, art.nombre AS articulo_nombre,
+               st.lote, st.fecha_vencimiento, st.cantidad_disponible, st.costo_referencia_bs,
+               st.fecha_ultima_actualizacion
+        FROM rida.almacen_stock st
+        JOIN rida.almacen a ON a.id_almacen = st.id_almacen
+        LEFT JOIN rida.cat_articulo art ON art.id_articulo = st.id_articulo
+        WHERE {where}
+        ORDER BY a.id_almacen, st.id_articulo, st.fecha_vencimiento NULLS LAST
+        {page}
+    """, qp)
+    for r in rows:
+        r["toneladas"] = float(r.get("cantidad_disponible") or 0) / 1000.0
+    return rows, int(total)
+
+
+def rida_cobertura(db: Session, f: dict | None = None, incluir_historico: bool = False):
+    f = f or {}
+    where, params = _rida_where(f, incluir_historico=incluir_historico, alias="s")
+    reg = _rows(db, f"""
+        SELECT s.id_departamento, s.id_municipio, dep.nombre AS departamento_nombre, mun.nombre AS municipio_nombre,
+               COUNT(DISTINCT f.id_familia) AS familias_registradas
+        FROM rida.familia f
+        JOIN rida.formulario_rida fr ON fr.id_formulario = f.id_formulario
+        JOIN rida.solicitud s ON s.id_evento_rida = fr.id_evento_rida
+        LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        LEFT JOIN shared.departamento dep ON dep.id = s.id_departamento
+        LEFT JOIN shared.municipio mun ON mun.id = s.id_municipio
+        WHERE {where}
+        GROUP BY s.id_departamento, s.id_municipio, dep.nombre, mun.nombre
+        ORDER BY dep.nombre, mun.nombre
+    """, params)
+
+    att_where = where.replace("s.id_evento_rida IS NOT NULL", "e.id_solicitud IS NOT NULL")
+    # Build attended aggregation from entregas of filtered solicitudes.
+    att = _rows(db, f"""
+        SELECT s.id_departamento, s.id_municipio,
+               COUNT(DISTINCT eb.id_familia) AS familias_atendidas
+        FROM rida.entrega e
+        JOIN rida.solicitud s ON s.id_solicitud = e.id_solicitud
+        LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        LEFT JOIN rida.entrega_beneficiario eb ON eb.id_entrega = e.id_entrega
+        WHERE {where}
+        GROUP BY s.id_departamento, s.id_municipio
+    """, params)
+
+    att_map = {(r.get("id_departamento"), r.get("id_municipio")): int(r.get("familias_atendidas") or 0) for r in att}
+    for r in reg:
+        at = att_map.get((r.get("id_departamento"), r.get("id_municipio")), 0)
+        reg_count = int(r.get("familias_registradas") or 0)
+        r["familias_atendidas"] = at
+        r["porcentaje_cobertura"] = round((at / reg_count * 100.0) if reg_count else 0.0, 2)
+        r["departamento"] = r.get("departamento_nombre")
+        r["municipio"] = r.get("municipio_nombre")
+    return reg
+
+
+def rida_trazabilidad(db: Session, f: dict | None = None, incluir_historico: bool = False):
+    f = f or {}
+    where, params = _rida_where(f, incluir_historico=incluir_historico, alias="s")
+    rows = _rows(db, f"""
+        SELECT s.id_departamento, dep.codigo_ine AS departamento_codigo_ine, COALESCE(dep.nombre,'') AS departamento_nombre,
+               s.id_municipio, mun.codigo_ine AS municipio_codigo_ine, COALESCE(mun.nombre,'') AS municipio_nombre,
+               ed.id_tipo_evento AS amenaza_id, COALESCE(te.nombre,'Sin tipo') AS amenaza_nombre,
+               COUNT(DISTINCT f.id_familia) AS familias_registradas,
+               COUNT(DISTINCT CASE WHEN eb.id_familia IS NOT NULL THEN f.id_familia END) AS familias_atendidas
+        FROM rida.familia f
+        JOIN rida.formulario_rida fr ON fr.id_formulario = f.id_formulario
+        JOIN rida.evento_rida ev ON ev.id_evento_rida = fr.id_evento_rida
+        JOIN rida.solicitud s ON s.id_evento_rida = ev.id_evento_rida
+        LEFT JOIN rida.entrega e ON e.id_solicitud = s.id_solicitud
+        LEFT JOIN rida.entrega_beneficiario eb ON eb.id_entrega = e.id_entrega AND eb.id_familia = f.id_familia
+        LEFT JOIN shared.municipio mun ON mun.id = s.id_municipio
+        LEFT JOIN shared.departamento dep ON dep.id = s.id_departamento
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN edan.tipo_evento te ON te.id_tipo_evento = ed.id_tipo_evento
+        WHERE {where}
+        GROUP BY s.id_departamento, dep.codigo_ine, s.id_municipio, mun.codigo_ine, ed.id_tipo_evento, dep.nombre, mun.nombre, te.nombre
+        ORDER BY dep.nombre, mun.nombre, te.nombre
+    """, params)
+    for r in rows:
+        reg = int(r.get("familias_registradas") or 0)
+        at = int(r.get("familias_atendidas") or 0)
+        r["departamento"] = {
+            "id": r.get("id_departamento"),
+            "codigo_ine": r.get("departamento_codigo_ine"),
+            "nombre": r.get("departamento_nombre"),
+        } if r.get("id_departamento") else r.get("departamento_nombre")
+        r["municipio"] = {
+            "id": r.get("id_municipio"),
+            "codigo_ine": r.get("municipio_codigo_ine"),
+            "nombre": r.get("municipio_nombre"),
+        } if r.get("id_municipio") else r.get("municipio_nombre")
+        r["amenaza"] = {
+            "id": r.get("amenaza_id"),
+            "nombre": r.get("amenaza_nombre"),
+        } if r.get("amenaza_id") else r.get("amenaza_nombre")
+        r["porcentaje_cobertura"] = round((at / reg * 100.0) if reg else 0.0, 2)
+    return rows
+
+
+def rida_beneficiarios(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False, incluir_historico: bool = False):
+    f = f or {}
+    where, params = _rida_where(f, incluir_historico=incluir_historico, alias="s")
+
+    total = _scalar(db, f"""
+        SELECT COUNT(DISTINCT f.id_familia)
+        FROM rida.familia f
+        JOIN rida.formulario_rida fr ON fr.id_formulario = f.id_formulario
+        JOIN rida.evento_rida ev ON ev.id_evento_rida = fr.id_evento_rida
+        JOIN rida.solicitud s ON s.id_evento_rida = ev.id_evento_rida
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        WHERE {where}
+    """, params) or 0
+
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qp = {**params, "limit": limit, "skip": skip} if not todos else params
+    ids = _rows(db, f"""
+        SELECT DISTINCT f.id_familia
+        FROM rida.familia f
+        JOIN rida.formulario_rida fr ON fr.id_formulario = f.id_formulario
+        JOIN rida.evento_rida ev ON ev.id_evento_rida = fr.id_evento_rida
+        JOIN rida.solicitud s ON s.id_evento_rida = ev.id_evento_rida
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        WHERE {where}
+        ORDER BY f.id_familia DESC
+        {page}
+    """, qp)
+
+    out = []
+    for row in ids:
+        fid = row["id_familia"]
+        det = _rows(db, """
+            SELECT f.id_familia, f.id_edan_localidad, el.localidad AS localidad_nombre,
+                   f.id_ubicacion_familia,
+                   (SELECT COUNT(*) FROM rida.integrante i WHERE i.id_familia = f.id_familia) AS personas,
+                   (SELECT string_agg(DISTINCT (i.nombre || ' ' || i.apellido), ', ')
+                    FROM rida.integrante i WHERE i.id_familia = f.id_familia AND i.es_jefe IS TRUE) AS jefe_familia,
+                   (SELECT i.numero_documento FROM rida.integrante i WHERE i.id_familia = f.id_familia AND i.es_jefe IS TRUE LIMIT 1) AS ci_jefe
+            FROM rida.familia f
+            LEFT JOIN edan.edan_localidades el ON el.id_edan_localidad = f.id_edan_localidad
+            WHERE f.id_familia = :fid
+        """, {"fid": fid})
+        d = det[0] if det else {"id_familia": fid}
+        # representative filtered solicitud/event for geo and motor
+        rep = _rows(db, f"""
+            SELECT s.id_solicitud, s.id_municipio, mun.nombre AS municipio_nombre, mun.codigo_ine AS municipio_codigo_ine,
+                   s.id_departamento, dep.nombre AS departamento_nombre, dep.codigo_ine AS departamento_codigo_ine,
+                   s.etapa, mod.codigo AS modalidad_codigo, mod.nombre AS modalidad,
+                   string_agg(DISTINCT wd.codigo, ', ') AS motores,
+                   string_agg(DISTINCT s.etapa, ', ') AS etapas
+            FROM rida.solicitud s
+            JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+            JOIN rida.formulario_rida fr ON fr.id_evento_rida = ev.id_evento_rida
+            LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+            LEFT JOIN rida.workflow_definicion wd ON wd.id_modalidad = s.id_modalidad
+            LEFT JOIN shared.municipio mun ON mun.id = s.id_municipio
+            LEFT JOIN shared.departamento dep ON dep.id = s.id_departamento
+            LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+            WHERE fr.id_evento_rida = (
+                SELECT fr2.id_evento_rida FROM rida.formulario_rida fr2 WHERE fr2.id_formulario = (
+                    SELECT f2.id_formulario FROM rida.familia f2 WHERE f2.id_familia = :fid
+                )
+            )
+            AND ({where.replace('s.id_evento_rida IS NOT NULL', 'TRUE')})
+            GROUP BY s.id_solicitud, s.id_municipio, mun.nombre, mun.codigo_ine, s.id_departamento, dep.nombre, dep.codigo_ine, s.etapa, mod.codigo, mod.nombre
+            ORDER BY s.id_solicitud
+            LIMIT 1
+        """, {**params, "fid": fid})
+        r = rep[0] if rep else {}
+        supports = _rows(db, """
+            SELECT COUNT(DISTINCT e.id_entrega) AS entregas,
+                   COALESCE(SUM(eb.cantidad),0) AS cantidad_apoyada,
+                   MAX(e.fecha_entrega) AS ultima_entrega
+            FROM rida.entrega_beneficiario eb
+            JOIN rida.entrega e ON e.id_entrega = eb.id_entrega
+            WHERE eb.id_familia = :fid
+        """, {"fid": fid})
+        sp = supports[0] if supports else {}
+        d.update({
+            "id_departamento": r.get("id_departamento"),
+            "departamento": {
+                "id": r.get("id_departamento"),
+                "codigo_ine": r.get("departamento_codigo_ine"),
+                "nombre": r.get("departamento_nombre"),
+            } if r.get("id_departamento") else r.get("departamento_nombre"),
+            "id_municipio": r.get("id_municipio"),
+            "municipio": {
+                "id": r.get("id_municipio"),
+                "codigo_ine": r.get("municipio_codigo_ine"),
+                "nombre": r.get("municipio_nombre"),
+            } if r.get("id_municipio") else r.get("municipio_nombre"),
+            "motores": [x for x in (r.get("motores") or "").split(", ") if x],
+            "etapas": [x for x in (r.get("etapas") or "").split(", ") if x],
+            "modalidad": r.get("modalidad"),
+            "entregas": int(sp.get("entregas") or 0),
+            "cantidad_apoyada": float(sp.get("cantidad_apoyada") or 0),
+            "ultima_entrega": sp.get("ultima_entrega"),
+        })
+        out.append(d)
+    return {"items": out, "total": int(total)}
+
+
+def rida_apoyos(db: Session, f: dict | None = None, agrupar_por: str = "familia", limit: int = 100, skip: int = 0, todos: bool = False):
+    f = f or {}
+    # Event/scope/motor filters come from RIDA; desde/hasta apply to the delivery date.
+    fe = {k: v for k, v in f.items() if k not in ("desde", "hasta")}
+    where_event, params = _rida_where(fe, incluir_historico=True, alias="s")
+    conds = [where_event]
+    if f.get("desde"):
+        conds.append("e.fecha_entrega >= :desde")
+        params["desde"] = f["desde"]
+    if f.get("hasta"):
+        conds.append("e.fecha_entrega <= :hasta")
+        params["hasta"] = f["hasta"]
+    where = " AND ".join(conds)
+    group_map = {
+        "familia": ("eb.id_familia", "COALESCE(eb.nombre_jefe_familia, 'Familia ' || eb.id_familia)"),
+        "persona": ("COALESCE(NULLIF(TRIM(eb.ci_jefe_familia), ''), eb.nombre_jefe_familia)", "COALESCE(eb.nombre_jefe_familia, eb.ci_jefe_familia, 'Sin nombre')"),
+        "comunidad": ("f.id_edan_localidad", "COALESCE(el.localidad, 'Comunidad ' || f.id_edan_localidad)"),
+        "municipio": ("s.id_municipio", "COALESCE(mun.nombre, 'Municipio ' || s.id_municipio)"),
+        "departamento": ("s.id_departamento", "COALESCE(dep.nombre, 'Departamento ' || s.id_departamento)"),
+    }
+    if agrupar_por not in group_map:
+        agrupar_por = "familia"
+    key_expr, label_expr = group_map[agrupar_por]
+
+    joins = """
+        FROM rida.entrega_beneficiario eb
+        JOIN rida.entrega e ON e.id_entrega = eb.id_entrega
+        JOIN rida.solicitud s ON s.id_solicitud = e.id_solicitud
+        LEFT JOIN rida.familia f ON f.id_familia = eb.id_familia
+        LEFT JOIN edan.edan_localidades el ON el.id_edan_localidad = f.id_edan_localidad
+        LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        LEFT JOIN shared.municipio mun ON mun.id = s.id_municipio
+        LEFT JOIN shared.departamento dep ON dep.id = s.id_departamento
+    """
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qp = {**params, "limit": limit, "skip": skip} if not todos else params
+    total = _scalar(db, f"""
+        SELECT COUNT(DISTINCT {key_expr}) {joins} WHERE {where}
+    """, params) or 0
+    rows = _rows(db, f"""
+        SELECT {key_expr} AS grupo_id,
+               {label_expr} AS grupo,
+               COUNT(DISTINCT e.id_entrega) AS entregas,
+               COUNT(eb.id_entrega_beneficiario) AS beneficiarios,
+               COALESCE(SUM(eb.cantidad),0) AS cantidad,
+               MIN(e.fecha_entrega) AS primera_entrega,
+               MAX(e.fecha_entrega) AS ultima_entrega
+        {joins}
+        WHERE {where}
+        GROUP BY {key_expr}, {label_expr}
+        ORDER BY entregas DESC, grupo
+        {page}
+    """, qp)
+    return {"items": rows, "total": int(total), "agrupar_por": agrupar_por}
+
+
+def ond_rida_donantes(db: Session, f: dict | None = None, incluir_historico: bool = False):
+    f = f or {}
+    where, params = _rida_where(f, incluir_historico=incluir_historico, alias="s")
+    # Donor report is based on external support; event filters apply when linked.
+    rows = _rows(db, f"""
+        SELECT COALESCE(p.nombre, ae.donante_nombre, 'Sin donante') AS donante,
+               p.tipo_donante,
+               COUNT(DISTINCT ae.id_apoyo_externo) AS apoyos,
+               COUNT(DISTINCT ae.id_familia) FILTER (WHERE ae.id_familia IS NOT NULL) AS familias,
+               COUNT(DISTINCT ae.id_integrante) FILTER (WHERE ae.id_integrante IS NOT NULL) AS personas,
+               COUNT(DISTINCT ae.id_edan_localidad) FILTER (WHERE ae.id_edan_localidad IS NOT NULL) AS comunidades,
+               COUNT(DISTINCT ae.id_municipio) FILTER (WHERE ae.id_municipio IS NOT NULL) AS municipios,
+               COALESCE(SUM(ae.cantidad),0) AS cantidad,
+               COALESCE(SUM(ae.peso_kg),0) AS peso_kg,
+               COALESCE(SUM(ae.volumen_m3),0) AS volumen_m3,
+               COALESCE(SUM(ae.valor_bs),0) AS valor_bs,
+               MIN(ae.fecha_apoyo) AS primera_fecha,
+               MAX(ae.fecha_apoyo) AS ultima_fecha
+        FROM rida.apoyo_externo ae
+        LEFT JOIN rida.proveedor p ON p.id_proveedor = ae.id_proveedor
+        LEFT JOIN rida.solicitud s ON s.id_solicitud = ae.id_solicitud
+        LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = COALESCE(ae.id_evento_rida, s.id_evento_rida)
+        LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+        LEFT JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        WHERE (ae.id_evento_rida IS NULL OR {where.replace('s.id_evento_rida IS NOT NULL', 'TRUE')})
+        GROUP BY COALESCE(p.nombre, ae.donante_nombre, 'Sin donante'), p.tipo_donante
+        ORDER BY apoyos DESC, donante
+    """, params)
+    for r in rows:
+        r["toneladas"] = float(r.get("peso_kg") or 0) / 1000.0
+    return rows
+
+
+def ond_rida_apoyos_externos(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+    f = f or {}
+    # Reuse apoyo_externo filters; desde/hasta are delivery/support dates.
+    conds = ["1=1"]
+    params = {}
+    if f.get("id_proveedor") is not None:
+        conds.append("ae.id_proveedor = :id_proveedor")
+        params["id_proveedor"] = f["id_proveedor"]
+    if f.get("id_evento_rida") is not None:
+        conds.append("ae.id_evento_rida = :id_evento_rida")
+        params["id_evento_rida"] = f["id_evento_rida"]
+    if f.get("id_solicitud") is not None:
+        conds.append("ae.id_solicitud = :id_solicitud")
+        params["id_solicitud"] = f["id_solicitud"]
+    if f.get("id_departamento") is not None:
+        conds.append("ae.id_departamento = :id_departamento")
+        params["id_departamento"] = f["id_departamento"]
+    if f.get("id_municipio") is not None:
+        conds.append("ae.id_municipio = :id_municipio")
+        params["id_municipio"] = f["id_municipio"]
+    if f.get("id_familia") is not None:
+        conds.append("ae.id_familia = :id_familia")
+        params["id_familia"] = f["id_familia"]
+    if f.get("id_articulo") is not None:
+        conds.append("ae.id_articulo = :id_articulo")
+        params["id_articulo"] = f["id_articulo"]
+    if f.get("desde"):
+        conds.append("ae.fecha_apoyo >= :desde")
+        params["desde"] = f["desde"]
+    if f.get("hasta"):
+        conds.append("ae.fecha_apoyo <= :hasta")
+        params["hasta"] = f["hasta"]
+    where = " AND ".join(conds)
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qp = {**params, "limit": limit, "skip": skip} if not todos else params
+    total = _scalar(db, f"SELECT COUNT(*) FROM rida.apoyo_externo ae WHERE {where}", params) or 0
+    rows = _rows(db, f"""
+        SELECT ae.*, COALESCE(p.nombre, ae.donante_nombre) AS donante, p.tipo_donante,
+               mun.nombre AS municipio_nombre, dep.nombre AS departamento_nombre,
+               art.nombre AS articulo_nombre
+        FROM rida.apoyo_externo ae
+        LEFT JOIN rida.proveedor p ON p.id_proveedor = ae.id_proveedor
+        LEFT JOIN shared.municipio mun ON mun.id = ae.id_municipio
+        LEFT JOIN shared.departamento dep ON dep.id = ae.id_departamento
+        LEFT JOIN rida.cat_articulo art ON art.id_articulo = ae.id_articulo
+        WHERE {where}
+        ORDER BY ae.fecha_apoyo DESC, ae.id_apoyo_externo DESC
+        {page}
+    """, qp)
+    return rows, int(total)
+
+
+def rida_evidencias(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
+                    evidencia: str | None = None):
+    f = f or {}
+    conds = ["1=1"]
+    params = {}
+    if f.get("id_departamento"):
+        conds.append("s.id_departamento = :id_departamento")
+        params["id_departamento"] = f["id_departamento"]
+    if f.get("id_municipio"):
+        conds.append("s.id_municipio = :id_municipio")
+        params["id_municipio"] = f["id_municipio"]
+    if f.get("id_solicitud"):
+        conds.append("s.id_solicitud = :id_solicitud")
+        params["id_solicitud"] = f["id_solicitud"]
+    if f.get("id_evento_rida"):
+        conds.append("s.id_evento_rida = :id_evento_rida")
+        params["id_evento_rida"] = f["id_evento_rida"]
+    if f.get("tipo_entrega"):
+        conds.append("e.tipo = :tipo_entrega")
+        params["tipo_entrega"] = f["tipo_entrega"]
+    if f.get("fuente"):
+        conds.append("eb.fuente = :fuente")
+        params["fuente"] = f["fuente"]
+    if f.get("dispositivo_id"):
+        conds.append("eb.dispositivo_id = :dispositivo_id")
+        params["dispositivo_id"] = f["dispositivo_id"]
+    if evidencia == "completa":
+        conds.append("v.cumple_evidencia IS TRUE")
+    elif evidencia == "faltante":
+        conds.append("COALESCE(v.cumple_evidencia, FALSE) IS FALSE")
+    if f.get("desde"):
+        conds.append("eb.hora_dispositivo >= :desde")
+        params["desde"] = f["desde"]
+    if f.get("hasta"):
+        conds.append("eb.hora_dispositivo <= (:hasta::date + interval '1 day')")
+        params["hasta"] = f["hasta"]
+    where = " AND ".join(conds)
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qp = {**params, "limit": limit, "skip": skip} if not todos else params
+    total = _scalar(db, f"""
+        SELECT COUNT(*)
+        FROM rida.v_entrega_evidencia_cumplimiento v
+        JOIN rida.entrega_beneficiario eb ON eb.id_entrega_beneficiario = v.id_entrega_beneficiario
+        JOIN rida.entrega e ON e.id_entrega = v.id_entrega
+        JOIN rida.solicitud s ON s.id_solicitud = v.id_solicitud
+        WHERE {where}
+    """, params) or 0
+    rows = _rows(db, f"""
+        SELECT v.id_entrega_beneficiario, v.local_uuid, v.id_entrega, v.id_solicitud, v.id_evento_rida,
+               v.tipo_entrega, e.nro_orden, s.etapa, s.id_municipio, mun.nombre AS municipio,
+               s.id_departamento, dep.nombre AS departamento,
+               eb.ci_jefe_familia, eb.nombre_jefe_familia, eb.codigo_familia, eb.parentesco,
+               eb.metodo_verificacion, eb.fuente, eb.dispositivo_id,
+               eb.hora_dispositivo, eb.hora_servidor, eb.lat AS entrega_lat, eb.lon AS entrega_lon,
+               v.evidencias_totales, v.fotos_validas, v.cumple_evidencia,
+               CASE WHEN v.id_acta_entrega IS NOT NULL THEN TRUE ELSE FALSE END AS con_acta
+        FROM rida.v_entrega_evidencia_cumplimiento v
+        JOIN rida.entrega_beneficiario eb ON eb.id_entrega_beneficiario = v.id_entrega_beneficiario
+        JOIN rida.entrega e ON e.id_entrega = v.id_entrega
+        JOIN rida.solicitud s ON s.id_solicitud = v.id_solicitud
+        LEFT JOIN shared.municipio mun ON mun.id = s.id_municipio
+        LEFT JOIN shared.departamento dep ON dep.id = s.id_departamento
+        WHERE {where}
+        ORDER BY eb.hora_servidor DESC, eb.id_entrega_beneficiario DESC
+        {page}
+    """, qp)
+    return rows, int(total)
+
+
+def rida_offline_sync(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+    f = f or {}
+    conds = ["1=1"]
+    params = {}
+    if f.get("sync_status"):
+        conds.append("ee.sync_status = :sync_status")
+        params["sync_status"] = f["sync_status"]
+    if f.get("fuente"):
+        conds.append("ee.fuente = :fuente")
+        params["fuente"] = f["fuente"]
+    if f.get("dispositivo_id"):
+        conds.append("ee.dispositivo_id = :dispositivo_id")
+        params["dispositivo_id"] = f["dispositivo_id"]
+    if f.get("id_entrega"):
+        conds.append("ee.id_entrega = :id_entrega")
+        params["id_entrega"] = f["id_entrega"]
+    if f.get("id_departamento"):
+        conds.append("s.id_departamento = :id_departamento")
+        params["id_departamento"] = f["id_departamento"]
+    if f.get("id_municipio"):
+        conds.append("s.id_municipio = :id_municipio")
+        params["id_municipio"] = f["id_municipio"]
+    if f.get("desde"):
+        conds.append("ee.hora_servidor >= :desde")
+        params["desde"] = f["desde"]
+    if f.get("hasta"):
+        conds.append("ee.hora_servidor <= (:hasta::date + interval '1 day')")
+        params["hasta"] = f["hasta"]
+    where = " AND ".join(conds)
+    joins = """
+        FROM rida.entrega_evidencia ee
+        LEFT JOIN rida.entrega e ON e.id_entrega = ee.id_entrega
+        LEFT JOIN rida.solicitud s ON s.id_solicitud = e.id_solicitud
+    """
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qp = {**params, "limit": limit, "skip": skip} if not todos else params
+    total = _scalar(db, f"SELECT COUNT(*) {joins} WHERE {where}", params) or 0
+    rows = _rows(db, f"""
+        SELECT ee.id_entrega_evidencia, ee.local_uuid_evidencia, ee.local_uuid_entrega,
+               ee.id_entrega, ee.id_entrega_beneficiario, ee.id_documento_servidor,
+               ee.tipo_evidencia, ee.archivo_nombre, ee.archivo_tipo_mime,
+               ee.archivo_tamano_bytes, ee.archivo_hash_sha256, ee.lat, ee.lon, ee.precision_m,
+               ee.hora_dispositivo, ee.hora_servidor, ee.sincronizado_en, ee.fuente,
+               ee.dispositivo_id, ee.sync_status, ee.intentos_sincronizacion, ee.ultimo_error,
+               e.nro_orden, s.id_solicitud, s.id_municipio, s.id_departamento
+        {joins}
+        WHERE {where}
+        ORDER BY ee.hora_servidor DESC, ee.id_entrega_evidencia DESC
+        {page}
+    """, qp)
+    return rows, int(total)
+
+
+def rida_rehabilitacion(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+    f = f or {}
+    conds = ["e.tipo = 'INSUMOS_REHABILITACION' OR mod.codigo = 'REHABILITACION_INSUMOS'"]
+    params = {}
+    if f.get("id_departamento"):
+        conds.append("s.id_departamento = :id_departamento")
+        params["id_departamento"] = f["id_departamento"]
+    if f.get("id_municipio"):
+        conds.append("s.id_municipio = :id_municipio")
+        params["id_municipio"] = f["id_municipio"]
+    if f.get("id_solicitud"):
+        conds.append("s.id_solicitud = :id_solicitud")
+        params["id_solicitud"] = f["id_solicitud"]
+    if f.get("id_evento_rida"):
+        conds.append("s.id_evento_rida = :id_evento_rida")
+        params["id_evento_rida"] = f["id_evento_rida"]
+    if f.get("id_modalidad"):
+        conds.append("s.id_modalidad = :id_modalidad")
+        params["id_modalidad"] = f["id_modalidad"]
+    if f.get("etapa"):
+        conds.append("s.etapa = :etapa")
+        params["etapa"] = f["etapa"]
+    if f.get("desde"):
+        conds.append("e.fecha_salida >= :desde")
+        params["desde"] = f["desde"]
+    if f.get("hasta"):
+        conds.append("e.fecha_salida <= :hasta")
+        params["hasta"] = f["hasta"]
+    where = " AND ".join(conds)
+    joins = """
+        FROM rida.entrega e
+        JOIN rida.solicitud s ON s.id_solicitud = e.id_solicitud
+        JOIN rida.cat_modalidad mod ON mod.id_modalidad = s.id_modalidad
+        LEFT JOIN shared.municipio mun ON mun.id = s.id_municipio
+        LEFT JOIN shared.departamento dep ON dep.id = s.id_departamento
+        LEFT JOIN rida.entrega_detalle ed ON ed.id_entrega = e.id_entrega
+        LEFT JOIN rida.entrega_beneficiario eb ON eb.id_entrega = e.id_entrega
+        LEFT JOIN rida.v_entrega_evidencia_cumplimiento v ON v.id_entrega_beneficiario = eb.id_entrega_beneficiario
+        LEFT JOIN rida.acta_entrega ae ON ae.id_entrega = e.id_entrega
+    """
+    group = """
+        GROUP BY e.id_entrega, e.id_solicitud, s.id_evento_rida, e.tipo, e.nro_orden, e.estado,
+                 e.estado_despacho, s.etapa, s.id_municipio, mun.nombre, s.id_departamento,
+                 dep.nombre, mod.codigo, mod.nombre
+    """
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qp = {**params, "limit": limit, "skip": skip} if not todos else params
+    total = _scalar(db, f"""
+        SELECT COUNT(DISTINCT e.id_entrega)
+        {joins}
+        WHERE {where}
+    """, params) or 0
+    rows = _rows(db, f"""
+        SELECT e.id_entrega, e.id_solicitud, s.id_evento_rida, e.tipo, e.nro_orden, e.estado,
+               e.estado_despacho, s.etapa, mod.codigo AS motor, mod.nombre AS modalidad,
+               s.id_municipio, mun.nombre AS municipio, s.id_departamento, dep.nombre AS departamento,
+               COALESCE(SUM(ed.cantidad_despachada), 0) AS cantidad_despachada,
+               COALESCE(SUM(ed.cantidad_entregada_acumulada), 0) AS cantidad_entregada,
+               COUNT(DISTINCT ed.id_detalle) AS detalles,
+               COUNT(DISTINCT eb.id_entrega_beneficiario) AS entregas_familia,
+               COUNT(*) FILTER (WHERE v.cumple_evidencia) AS entregas_con_evidencia,
+               COUNT(*) FILTER (WHERE v.id_entrega_beneficiario IS NOT NULL AND COALESCE(v.cumple_evidencia, FALSE) IS FALSE) AS entregas_sin_evidencia,
+               COUNT(DISTINCT ae.id_acta_entrega) AS actas
+        {joins}
+        WHERE {where}
+        {group}
+        ORDER BY e.fecha_creacion DESC, e.id_entrega DESC
+        {page}
+    """, qp)
+    return rows, int(total)
+
+
+def rida_maquinaria(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+    f = f or {}
+    conds = ["1=1"]
+    params = {}
+    if f.get("id_solicitud"):
+        conds.append("em.id_solicitud = :id_solicitud")
+        params["id_solicitud"] = f["id_solicitud"]
+    if f.get("id_evento_rida"):
+        conds.append("s.id_evento_rida = :id_evento_rida")
+        params["id_evento_rida"] = f["id_evento_rida"]
+    if f.get("id_departamento"):
+        conds.append("s.id_departamento = :id_departamento")
+        params["id_departamento"] = f["id_departamento"]
+    if f.get("id_municipio"):
+        conds.append("s.id_municipio = :id_municipio")
+        params["id_municipio"] = f["id_municipio"]
+    if f.get("desde"):
+        conds.append("em.fecha_desde >= :desde")
+        params["desde"] = f["desde"]
+    if f.get("hasta"):
+        conds.append("em.fecha_desde <= (:hasta::date + interval '1 day')")
+        params["hasta"] = f["hasta"]
+    where = " AND ".join(conds)
+    joins = """
+        FROM rida.entrega_maquinaria em
+        JOIN rida.solicitud s ON s.id_solicitud = em.id_solicitud
+        LEFT JOIN rida.entrega e ON e.id_entrega = em.id_entrega
+        LEFT JOIN rida.cat_insumo_rehabilitacion i ON i.id_insumo = em.id_insumo_rehabilitacion
+        LEFT JOIN shared.municipio m ON m.id = s.id_municipio
+        LEFT JOIN shared.departamento d ON d.id = s.id_departamento
+    """
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qp = {**params, "limit": limit, "skip": skip} if not todos else params
+    total = _scalar(db, f"SELECT COUNT(*) {joins} WHERE {where}", params) or 0
+    rows = _rows(db, f"""
+        SELECT em.*, i.codigo AS codigo_insumo, i.nombre AS insumo, e.nro_orden, e.tipo AS tipo_entrega,
+               s.id_evento_rida, s.etapa, s.id_municipio, m.nombre AS municipio, s.id_departamento, d.nombre AS departamento
+        {joins}
+        WHERE {where}
+        ORDER BY COALESCE(em.fecha_desde, em.fecha_creacion) DESC, em.id_entrega_maquinaria DESC
+        {page}
+    """, qp)
+    return rows, int(total)
+
+
+def rida_operacion(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False, motor: str | None = None):
+    f = f or {}
+    conds = ["s.id_modalidad <> 4", "cm.activo = TRUE"]
+    params = {}
+    if motor:
+        conds.append("wd.codigo = :motor")
+        params["motor"] = motor
+    if f.get("id_departamento"):
+        conds.append("s.id_departamento = :id_departamento")
+        params["id_departamento"] = f["id_departamento"]
+    if f.get("id_municipio"):
+        conds.append("s.id_municipio = :id_municipio")
+        params["id_municipio"] = f["id_municipio"]
+    if f.get("id_tipo_evento"):
+        conds.append("ev.id_tipo_evento = :id_tipo_evento")
+        params["id_tipo_evento"] = f["id_tipo_evento"]
+    if f.get("desde"):
+        conds.append("s.fecha_inicio >= :desde")
+        params["desde"] = f["desde"]
+    if f.get("hasta"):
+        conds.append("s.fecha_inicio <= (:hasta::date + interval '1 day')")
+        params["hasta"] = f["hasta"]
+    where = " AND ".join(conds)
+    base_query = f"""
+        SELECT
+            s.id_solicitud, s.id_municipio, m.nombre AS municipio, s.id_departamento, d.nombre AS departamento,
+            s.id_modalidad, cm.codigo AS modalidad_codigo, cm.nombre AS modalidad, wd.codigo AS motor,
+            s.etapa,
+            (SELECT COUNT(*) FROM rida.entrega e WHERE e.id_solicitud = s.id_solicitud) AS pecosas,
+            (SELECT COUNT(*) FROM rida.entrega e WHERE e.id_solicitud = s.id_solicitud AND e.tipo='AYUDA_HUMANITARIA') AS pecosas_ah,
+            (SELECT COUNT(*) FROM rida.entrega e WHERE e.id_solicitud = s.id_solicitud AND e.tipo='INSUMOS_REHABILITACION') AS pecosas_rehab,
+            (SELECT COUNT(*) FROM rida.entrega e WHERE e.id_solicitud = s.id_solicitud AND e.tipo='EQUIPAMIENTO_UMEE') AS pecosas_umee,
+            (SELECT COUNT(*) FROM rida.entrega e WHERE e.id_solicitud = s.id_solicitud AND e.estado_despacho='DESPACHADA') AS pecosas_despachadas,
+            (SELECT COALESCE(SUM(ed.cantidad),0) FROM rida.entrega_detalle ed JOIN rida.entrega e ON e.id_entrega=ed.id_entrega WHERE e.id_solicitud = s.id_solicitud) AS cantidad_planificada,
+            (SELECT COALESCE(SUM(ed.cantidad_despachada),0) FROM rida.entrega_detalle ed JOIN rida.entrega e ON e.id_entrega=ed.id_entrega WHERE e.id_solicitud = s.id_solicitud) AS cantidad_despachada,
+            (SELECT COUNT(*) FROM rida.entrega_maquinaria em WHERE em.id_solicitud = s.id_solicitud) AS controles_maquinaria,
+            (SELECT COALESCE(SUM(em.cantidad_horas),0) FROM rida.entrega_maquinaria em WHERE em.id_solicitud = s.id_solicitud) AS horas_maquinaria,
+            (SELECT COUNT(*) FROM rida.acta_entrega ae JOIN rida.entrega e ON e.id_entrega=ae.id_entrega WHERE e.id_solicitud=s.id_solicitud AND ae.tipo IN ('ACTA_ENTREGA','ACTA_ENTREGA_MUNICIPIO','ACTA_RECEPCION_UMEE')) AS actas_entrega,
+            (SELECT COUNT(*) FROM rida.acta_entrega ae JOIN rida.entrega e ON e.id_entrega=ae.id_entrega WHERE e.id_solicitud=s.id_solicitud AND ae.tipo='ACTA_DESCARGO') AS actas_descargo,
+            (SELECT COUNT(*) FROM rida.entrega_beneficiario eb JOIN rida.entrega e ON e.id_entrega=eb.id_entrega WHERE e.id_solicitud=s.id_solicitud) AS entregas_familia,
+            (SELECT COUNT(*) FROM rida.v_entrega_evidencia_cumplimiento v JOIN rida.entrega_beneficiario eb ON eb.id_entrega_beneficiario=v.id_entrega_beneficiario JOIN rida.entrega e ON e.id_entrega=eb.id_entrega WHERE e.id_solicitud=s.id_solicitud AND v.cumple_evidencia) AS entregas_con_evidencia
+        FROM rida.solicitud s
+        JOIN rida.cat_modalidad cm ON cm.id_modalidad = s.id_modalidad
+        JOIN rida.evento_rida ev ON ev.id_evento_rida = s.id_evento_rida
+        LEFT JOIN rida.workflow_definicion wd ON wd.id_modalidad = s.id_modalidad
+        LEFT JOIN shared.municipio m ON m.id = s.id_municipio
+        LEFT JOIN shared.departamento d ON d.id = s.id_departamento
+        WHERE {where}
+    """
+    agg_query = f"""
+        SELECT id_municipio AS municipio_id, municipio, id_departamento AS departamento_id, departamento,
+               id_modalidad AS modalidad_id, modalidad_codigo, modalidad, motor,
+               COUNT(*) AS solicitudes,
+               COUNT(*) FILTER (WHERE etapa='CERRADA') AS cerradas,
+               COUNT(*) FILTER (WHERE etapa='ENVIADA') AS por_iniciar,
+               SUM(pecosas) AS pecosas,
+               SUM(pecosas_ah) AS pecosas_ah,
+               SUM(pecosas_rehab) AS pecosas_rehab,
+               SUM(pecosas_umee) AS pecosas_umee,
+               SUM(pecosas_despachadas) AS pecosas_despachadas,
+               COALESCE(SUM(cantidad_planificada),0) AS cantidad_planificada,
+               COALESCE(SUM(cantidad_despachada),0) AS cantidad_despachada,
+               SUM(controles_maquinaria) AS controles_maquinaria,
+               COALESCE(SUM(horas_maquinaria),0) AS horas_maquinaria,
+               SUM(actas_entrega) AS actas_entrega,
+               SUM(actas_descargo) AS actas_descargo,
+               SUM(entregas_familia) AS entregas_familia,
+               SUM(entregas_con_evidencia) AS entregas_con_evidencia
+        FROM ({base_query}) base
+        GROUP BY id_municipio, municipio, id_departamento, departamento, id_modalidad, modalidad_codigo, modalidad, motor
+        ORDER BY COUNT(*) DESC, departamento, municipio
+    """
+    total_sql = f"SELECT COUNT(*) FROM (SELECT 1 FROM ({base_query}) base GROUP BY id_municipio, municipio, id_departamento, departamento, id_modalidad, modalidad_codigo, modalidad, motor) x"
+    total = _scalar(db, total_sql, params) or 0
+    if todos:
+        rows = _rows(db, agg_query, params)
+    else:
+        rows = _rows(db, agg_query + " OFFSET :skip LIMIT :limit", {**params, "skip": skip, "limit": limit})
+    return rows, int(total)

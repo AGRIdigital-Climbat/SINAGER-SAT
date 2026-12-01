@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
@@ -104,6 +104,8 @@ class OrdenDespachoItem(BaseModel):
 
 class OrdenDespachoCreate(BaseModel):
     id_almacen: int | None = None
+    fecha_salida: date | None = None
+    nombre_quien_recibe: str | None = None
     serie: list[OrdenDespachoItem] | None = Field(
         None, description="Articulos a despachar -> rida.entrega_detalle")
     observaciones: str | None = None

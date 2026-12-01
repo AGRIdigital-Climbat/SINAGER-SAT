@@ -75,11 +75,12 @@ No hay botón de "cerrar sesión" en la API: al volver a iniciar sesión se inva
 | 6 | UGR Municipio | **CRUD completo** | CRUD | Gestiona eventos; aprueba el nivel `entrega` (su municipio) |
 | 7 | Responsable Local | **Creación y lectura** | CRUD | Token largo. **No aprueba ningún nivel** |
 | 8 | Alcalde | Lectura | Lectura | **Ya no visa ningún nivel** (v2.59.0); token largo |
-| 9 | VIDECI Departamental | Lectura + actualización | Lectura | Ve su departamento; aprueba `validacion` y `despacho` |
-| 14 | Almacén | Lectura + actualización | — | **Ya no visa ningún nivel** (v2.60.0) |
-| 15 | Viceministro | Lectura + actualización | — | Visas `viceministro` y `revision_articulos` (nacional) |
-| 16 | DGEA | Lectura + actualización | — | Visas `dgea` (nacional) |
+| 9 | VIDECI Departamental | Lectura + actualización | Lectura | Ve su departamento; aprueba `validacion`, `despacho` y varios niveles según motor |
+| 14 | Almacén | Lectura + actualización | — | Desde v2.79.0 visa `almacen` y `despacho` en ayuda humanitaria |
+| 15 | Viceministro | Lectura + actualización | — | Visas `viceministro` y `revision`/`revision_articulos` (nacional) |
+| 16 | DGEA | Lectura + actualización | — | Visas `autorizacion` de respuesta inmediata (nacional) |
 | 17 | Gestión de Suministro | Lectura + actualización | — | Visas `suministro` (nacional) |
+| 19 | DGPR | Lectura + actualización | — | Visas `dgpr` en rehabilitación e insumos (nacional) |
 | 12 | Usuario recolector | *(sin permisos explícitos)* | — | Solo lectura general |
 | 13 | Observador local | *(sin permisos explícitos)* | — | Solo lectura general |
 

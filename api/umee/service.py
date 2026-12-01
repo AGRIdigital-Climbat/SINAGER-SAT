@@ -68,7 +68,7 @@ def _user_scope(user: dict) -> dict:
 
 def validar_scope_expediente(db: Session, user: dict, id_solicitud: int) -> dict:
     sol = _row(db, """
-        SELECT id_solicitud, id_modalidad, id_municipio, id_departamento
+        SELECT id_solicitud, id_modalidad, id_municipio, id_departamento, etapa
         FROM rida.solicitud
         WHERE id_solicitud = :id_solicitud
     """, {"id_solicitud": id_solicitud})
@@ -845,3 +845,52 @@ def actualizar_entrega_detalle(db: Session, id_solicitud: int, id_entrega: int, 
         db.execute(text(f"UPDATE rida.entrega_detalle SET {', '.join(set_parts)} WHERE id_detalle = :id"), params)
         db.commit()
     return obtener_entrega(db, id_solicitud, id_entrega)
+
+
+def _checklist_instancia1_umee(db: Session, id_solicitud: int) -> bool:
+    fila = _row(db, """
+        SELECT COUNT(*) AS total,
+               COUNT(sd.id_solicitud_documento) AS completados
+        FROM rida.cat_requisito r
+        LEFT JOIN rida.solicitud_documento sd
+          ON sd.id_requisito = r.id_requisito
+         AND sd.id_solicitud = :id_solicitud AND sd.valido = TRUE
+        WHERE r.id_modalidad = :id_modalidad AND r.instancia = 1 AND r.es_documento = TRUE
+    """, {"id_solicitud": id_solicitud, "id_modalidad": MODALIDAD_UMEE})
+    return bool(fila and fila["total"] > 0 and fila["completados"] >= fila["total"])
+
+
+def enviar_expediente(db: Session, id_solicitud: int, id_usuario: int, user: dict,
+                      observaciones: str | None = None) -> dict:
+    sol = validar_scope_expediente(db, user, id_solicitud)
+    from ..motor_aprobacion import service as _ms
+
+    if sol["etapa"] in ("EN_APROBACION", "APROBADA", "AUTORIZADA", "DESPACHADA", "ENTREGADA", "CERRADA"):
+        resultado = _ms.obtener_aprobacion(db, id_solicitud, "RESPUESTA_INMEDIATA", user)
+        return {"solicitud": sol, "aprobacion": resultado, "enviado": False}
+
+    if sol["etapa"] != "BORRADOR" and sol["etapa"] != "ENVIADA":
+        raise HTTPException(status_code=409, detail=f"No se puede enviar a aprobación desde {sol['etapa']}")
+
+    if not _checklist_instancia1_umee(db, id_solicitud):
+        raise HTTPException(
+            status_code=409,
+            detail="El expediente UMEE exige el checklist de instancia 1 completo antes de enviarlo a aprobación",
+        )
+
+    db.execute(text("""
+        UPDATE rida.solicitud
+        SET etapa = 'ENVIADA', fecha_inicio = COALESCE(fecha_inicio, (NOW() AT TIME ZONE 'America/La_Paz'))
+        WHERE id_solicitud = :id
+    """), {"id": id_solicitud})
+    db.execute(text("""
+        INSERT INTO rida.bitacora (id_solicitud, paso_orden, paso_nombre, accion, estado_resultante, observaciones, id_usuario, tipo_evento, metadata)
+        VALUES (:id, 0, 'Envío UMEE a aprobación', 'ENVIAR_UMEE', 'ENVIADA', :obs, :usr, 'UMEE_ENVIADO',
+                CAST(:meta AS jsonb))
+    """), {
+        "id": id_solicitud, "obs": observaciones, "usr": id_usuario,
+        "meta": '{"motor":"RESPUESTA_INMEDIATA"}',
+    })
+    db.commit()
+    resultado = _ms.iniciar_motor(db, id_solicitud, "RESPUESTA_INMEDIATA", user)
+    return {"solicitud": _row(db, "SELECT id_solicitud, etapa FROM rida.solicitud WHERE id_solicitud=:id", {"id": id_solicitud}), "aprobacion": resultado, "enviado": True}

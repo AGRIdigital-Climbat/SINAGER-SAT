@@ -23,6 +23,7 @@ from .schemas import (
     DocumentoUmeeUpdate,
     ExpedienteUmeeCreate,
     ExpedienteUmeeDetalleResponse,
+    ExpedienteUmeeEnviarRequest,
     ExpedienteUmeeResponse,
     RequerimientoUmeeCreate,
     RequerimientoUmeeResponse,
@@ -205,6 +206,35 @@ def obtener_checklist(
 # ---------------------------------------------------------------------------
 #  Fase 2: Gestión documental del expediente (sin motor/estados)
 # ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/expedientes/{id_solicitud}/enviar",
+    tags=[TAG_UMEE],
+    status_code=201,
+    response_model=DataItemResponse[dict],
+    summary="Enviar expediente UMEE a aprobación e iniciar motor",
+    description=(
+        "Puente operativo UMEE: valida checklist de instancia 1, pasa el expediente "
+        "`BORRADOR → ENVIADA` e inicia el motor `RESPUESTA_INMEDIATA`. Idempotente si "
+        "ya está en workflow."
+    ),
+)
+def enviar_expediente(
+    id_solicitud: int,
+    body: ExpedienteUmeeEnviarRequest | None = None,
+    db: Session = Depends(get_db),
+    _user=Depends(get_current_user),
+):
+    if _user.get("id_rol") not in ROLES_ESCRITURA:
+        raise HTTPException(status_code=403, detail="No tiene permisos para enviar expedientes UMEE")
+    try:
+        data = service.enviar_expediente(db, id_solicitud, _user["id_usuario"], _user, (body or ExpedienteUmeeEnviarRequest()).observaciones)
+        return DataItemResponse(message="Expediente UMEE enviado a aprobación", data=data)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise db_error(e)
 
 @router.post(
     "/expedientes/{id_solicitud}/documentos",

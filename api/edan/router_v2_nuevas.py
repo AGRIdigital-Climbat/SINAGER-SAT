@@ -654,6 +654,8 @@ def deshacer_edan(ref: str, db: Session = Depends(get_db),
     return SuccessResponse(message="EDAN deshecho correctamente", data=data)
 
 
+@router.get("/detallado", tags=[TAG_BASE, TAG_EDAN],
+            summary="Listar EDANs completos en modo DETALLADO con filtros (cabecera + localidades con las 14 secciones)")
 @router.get("/", tags=[TAG_BASE, TAG_EDAN],
             summary="Listar EDANs con filtros (cabecera con id + uuid, FKs anidadas §20.16)")
 def listar_edans(
@@ -693,6 +695,9 @@ def listar_edans(
     skip: int = Query(0, ge=0, description="EDAN a saltar (paginación, sólo con limit)"),
     limit: int = Query(50, ge=1, le=500, description="Cantidad a devolver (los más recientes primero)"),
     todos: bool = Query(False, description="true = devolver todos sin LIMIT/OFFSET"),
+    modo: Literal["detallado", "compacto"] = Query(
+        "detallado", description="detallado = localidades con las 14 secciones; "
+                                 "compacto = sólo secciones con datos + sumatorias"),
     db: Session = Depends(get_db), user=Depends(get_current_user)):
     """Mismos filtros/scope que el `GET /` viejo (scope geográfico forzado;
     roles 6/7 ven sólo sus EDAN; `limit`+`skip`+`todos` convención de
@@ -732,7 +737,7 @@ def listar_edans(
     f.update(service_viejo.scope_geografico(user))
     if user["id_rol"] in (6, 7) and f.get("id_usuario_ugr") is None:
         f["id_usuario_ugr"] = user["id_usuario"]
-    data, total = svc_edan.listar_edans_nuevo(db, user, f, skip, limit, todos)
+    data, total = svc_edan.listar_edans_nuevo(db, user, f, skip, limit, todos, modo=modo)
     return SuccessResponse(message="EDANs listados correctamente", data=data, total=total)
 
 

@@ -93,15 +93,20 @@ class CatEtapaSolicitudResponse(BaseModel):
 class BitacoraItemResponse(BaseModel):
     id_bitacora: int
     id_solicitud: int
-    # Nullable en BD: las filas previas a la maquina de aprobaciones lo tienen
-    # NULL, y declararlo obligatorio las hacia fallar la respuesta entera.
     paso_orden: int | None = None
     paso_nombre: str | None = None
     accion: str | None = None
     estado_resultante: str | None = None
     observaciones: str | None = None
     id_usuario: int | None = None
+    usuario_nombre: str | None = None
+    usuario_rol_nombre: str | None = None
     fecha: datetime | None = None
+    motor: str | None = None
+    id_workflow: int | None = None
+    nivel: str | None = None
+    tipo_evento: str | None = None
+    metadata: dict | None = None
 
 
 class TransicionRequest(BaseModel):

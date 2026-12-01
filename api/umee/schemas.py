@@ -33,6 +33,10 @@ class ExpedienteUmeeCreate(BaseModel):
     observaciones: str | None = Field(None, description="Observaciones iniciales del expediente")
 
 
+class ExpedienteUmeeEnviarRequest(BaseModel):
+    observaciones: str | None = Field(None, description="Observaciones del envío a aprobación")
+
+
 class ExpedienteUmeeResponse(BaseModel):
     id_solicitud: int
     id_evento_rida: int
