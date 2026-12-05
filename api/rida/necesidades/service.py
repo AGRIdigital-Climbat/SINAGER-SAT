@@ -388,7 +388,7 @@ def listar_necesidades(db: Session, filters: dict, skip: int = 0, limit: int = 5
                n.id_categoria_ayuda, c.nombre as categoria_nombre,
                COALESCE(a.unidad_de_medida, n.unidad_de_medida) as unidad_de_medida,
                n.cantidad, n.prioridad, n.estado, n.fuente,
-               n.id_regla_necesidad as id_regla,
+               NULL::int AS id_regla,
                fa.id_edan_localidad, el.localidad as localidad_nombre,
                tl.id_tipo_localidad, tl.nombre as tipo_localidad_nombre,
                n.fecha_creacion, n.fecha_modificacion
@@ -412,7 +412,7 @@ def get_necesidad(db: Session, id_necesidad: int) -> dict | None:
                n.id_categoria_ayuda, c.nombre as categoria_nombre,
                COALESCE(a.unidad_de_medida, n.unidad_de_medida) as unidad_de_medida,
                n.cantidad, n.prioridad, n.estado, n.fuente,
-               n.id_regla_necesidad as id_regla,
+               NULL::int AS id_regla,
                fa.id_edan_localidad, el.localidad as localidad_nombre,
                tl.id_tipo_localidad, tl.nombre as tipo_localidad_nombre,
                n.fecha_creacion, n.fecha_modificacion
@@ -520,7 +520,6 @@ def actualizar_necesidad(db: Session, id_necesidad: int, data: dict) -> dict | N
     
     if fields:
         fields.append("fuente = 'manual'")
-        fields.append("id_regla_necesidad = NULL")
         fields.append("fecha_modificacion = NOW()")
         db.execute(text(f"UPDATE rida.necesidad SET {', '.join(fields)} WHERE id_necesidad = :id"), params)
         db.commit()
@@ -620,7 +619,6 @@ def sync_necesidades(db: Session, batch: list[dict], user_id: int | None = None)
                         params[col] = item[col]
                 if fields:
                     fields.append("fuente = 'manual'")
-                    fields.append("id_regla_necesidad = NULL")
                     fields.append("fecha_modificacion = NOW()")
                     db.execute(text(f"UPDATE rida.necesidad SET {', '.join(fields)} WHERE id_necesidad = :id"), params)
                     db.commit()

@@ -15,6 +15,7 @@ departamento se resuelven por `solicitud.id_evento_rida -> evento_rida -> edan`.
 """
 
 import json
+import math
 from datetime import date, datetime
 
 from fastapi import HTTPException
@@ -22,7 +23,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import motor, motor_necesidades, motor_asignacion
+from . import motor_asignacion
 
 # ============================================================================
 #  Helpers SQL (mismo patron que el resto de la API)
@@ -327,7 +328,6 @@ def _registrar_paso(db: Session, id_solicitud: int, paso_orden: int, paso_nombre
     wf = _row(db, "SELECT id_workflow FROM rida.workflow_definicion WHERE codigo = :c", {"c": motor})
     if wf:
         id_workflow = wf["id_workflow"]
-    import json
     db.execute(text("""
         INSERT INTO rida.bitacora
             (id_solicitud, paso_orden, paso_nombre, accion, estado_resultante, observaciones,
@@ -404,8 +404,9 @@ def _derivados(db: Session, sol: dict) -> dict:
         nombre = u["nombre"] if u else None
 
     tiene = _row(db, """
-        SELECT 1 AS ok FROM rida.solicitud_articulo
-        WHERE id_solicitud = :id LIMIT 1
+        SELECT 1 AS ok FROM rida.plan_asignacion
+        WHERE id_solicitud = :id AND modo='confirmado' AND estado='vigente'
+        LIMIT 1
     """, {"id": sol["id_solicitud"]})
 
     return {
@@ -472,15 +473,22 @@ def listar_expedientes(db: Session, filtros: dict, skip: int, limit: int,
 
 
 def listar_articulos(db: Session, id_solicitud: int) -> list:
+    """Articulos del expediente derivados del plan de asignacion vigente
+    (v2.85). Reemplaza a la antigua lectura de solicitud_articulo."""
     return _rows(db, """
-        SELECT sa.id_solicitud_articulo, sa.id_solicitud, sa.id_articulo,
-               a.nombre AS articulo, a.codigo AS codigo_articulo,
-               sa.id_regla, r.nombre_regla,
-               sa.cantidad, sa.unidad, sa.aprobado, sa.fuente, sa.observaciones, sa.fecha
-        FROM rida.solicitud_articulo sa
-        JOIN rida.cat_articulo a ON a.id_articulo = sa.id_articulo
-        LEFT JOIN rida.regla_calculo_kit r ON r.id_regla = sa.id_regla
-        WHERE sa.id_solicitud = :id
+        SELECT MIN(d.id_plan_detalle) AS id_solicitud_articulo,
+               d.id_articulo, a.nombre AS articulo, a.codigo AS codigo_articulo,
+               NULL::int AS id_regla, NULL::varchar AS nombre_regla,
+               SUM(d.asignado) AS cantidad,
+               MAX(a.unidad_de_medida) AS unidad,
+               NULL::bool AS aprobado, 'motor' AS fuente,
+               NULL::text AS observaciones,
+               MAX(d.fecha_creacion) AS fecha
+        FROM rida.plan_asignacion_detalle d
+        JOIN rida.plan_asignacion p ON p.id_plan = d.id_plan
+        JOIN rida.cat_articulo a ON a.id_articulo = d.id_articulo
+        WHERE p.id_solicitud = :id AND p.modo='confirmado' AND p.estado='vigente'
+        GROUP BY d.id_articulo, a.nombre, a.codigo
         ORDER BY a.nombre
     """, {"id": id_solicitud})
 
@@ -642,165 +650,6 @@ def guardar_evaluacion(db: Session, id_solicitud: int, id_usuario: int, body,
     from ..motor_aprobacion import service as _ms
     resultado = _ms.aprobar_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", "evaluacion", user or {"id_usuario": id_usuario, "id_rol": 1}, None)
     return _schema_aprobaciones_ayuda(db, resultado, id_solicitud)
-
-
-def _persistir_agregados(db: Session, id_solicitud: int, agregados: list,
-                         forzar: bool) -> int:
-    """Upsert de los totales por articulo en solicitud_articulo (fuente='motor').
-
-    Las filas fuente='manual' NO se tocan salvo forzar=True.
-    Devuelve cuantas filas se escribieron.
-    """
-    existentes = {a["id_articulo"]: a for a in listar_articulos(db, id_solicitud)}
-    escritas = 0
-    for calc in agregados:
-        ex = existentes.get(calc["id_articulo"])
-        if ex and ex["fuente"] == "manual" and not forzar:
-            continue  # el ajuste manual manda sobre el motor
-        if ex:
-            db.execute(text("""
-                UPDATE rida.solicitud_articulo
-                SET cantidad = :cant, unidad = :uni, id_regla = :reg,
-                    fecha = CURRENT_TIMESTAMP
-                WHERE id_solicitud = :id AND id_articulo = :art
-            """), {"cant": calc["cantidad"], "uni": calc["unidad"],
-                   "reg": calc["id_regla"], "id": id_solicitud,
-                   "art": calc["id_articulo"]})
-        else:
-            db.execute(text("""
-                INSERT INTO rida.solicitud_articulo
-                    (id_solicitud, id_articulo, id_regla, cantidad, unidad, fuente)
-                VALUES (:id, :art, :reg, :cant, :uni, 'motor')
-            """), {"id": id_solicitud, "art": calc["id_articulo"],
-                   "reg": calc["id_regla"], "cant": calc["cantidad"],
-                   "uni": calc["unidad"]})
-        escritas += 1
-    return escritas
-
-
-def _ultima_version(db: Session, id_regla: int) -> dict | None:
-    return _row(db, """
-        SELECT id_version, numero_version, configuracion_json
-        FROM rida.regla_calculo_version
-        WHERE id_regla = :id ORDER BY numero_version DESC LIMIT 1
-    """, {"id": id_regla})
-
-
-def _registrar_ejecucion(db: Session, id_solicitud: int, id_usuario: int | None,
-                         por_familia: list, version_map: dict) -> str:
-    """Historial de una ejecucion OPERATIVA: cabecera + detalle por familia."""
-    id_calculo = db.execute(text("""
-        INSERT INTO rida.ejecucion_calculo (id_solicitud, modo, estado, id_usuario)
-        VALUES (:sol, 'operativo', 'completado', :usr)
-        RETURNING id_calculo
-    """), {"sol": id_solicitud, "usr": id_usuario}).scalar()
-    for f in por_familia:
-        id_version = version_map.get(f["id_regla"])
-        if id_version is None:
-            raise HTTPException(
-                status_code=409,
-                detail=f"La regla {f['id_regla']} está publicada sin versión "
-                       f"registrada; publíquela de nuevo")
-        db.execute(text("""
-            INSERT INTO rida.ejecucion_calculo_detalle
-                (id_calculo, id_familia, id_regla, id_version, id_articulo,
-                 cantidad_calculada, unidad_medida)
-            VALUES (:calc, :fam, :reg, :ver, :art, :cant, :uni)
-        """), {"calc": id_calculo, "fam": f["id_familia"], "reg": f["id_regla"],
-               "ver": id_version, "art": f["id_articulo"],
-               "cant": f["cantidad"], "uni": f["unidad"]})
-    return str(id_calculo)
-
-
-def ejecutar_motor_calculo(db: Session, id_solicitud: int, user: dict | None,
-                           forzar: bool = False, persistir: bool = True) -> dict:
-    """Motor de calculo por KITS (§2.6). persistir=False = preview.
-
-    Cada kit devuelve UNA fila por detalle (calculados); al persistir las
-    cantidades se SUMAN por articulo (un mismo articulo en 2 kits se suma)
-    y el id_regla guardado es el del kit con mayor prioridad. v2.58.0: una
-    ejecucion persistida queda en el historial (ejecucion_calculo + detalle
-    por familia); el preview no deja rastro.
-    """
-    sol = _sol_or_404(db, id_solicitud)
-    if user is not None:
-        validar_scope(db, user, id_solicitud)
-    if persistir and sol["etapa"] != "EN_APROBACION":
-        raise HTTPException(
-            status_code=409,
-            detail=f"El motor debe estar iniciado (etapa EN_APROBACION, actual: {sol['etapa']})")
-    calculados, por_familia = motor.ejecutar_kits_completo(
-        db, sol["id_evento_rida"], con_desglose=True)
-    agregados = motor.agrupar_calculados(calculados)
-    if persistir:
-        _persistir_agregados(db, id_solicitud, agregados, forzar)
-        version_map = {}
-        for rid in {c["id_regla"] for c in calculados}:
-            v = _ultima_version(db, rid)
-            if v:
-                version_map[rid] = v["id_version"]
-        _registrar_ejecucion(
-            db, id_solicitud, user["id_usuario"] if user else None,
-            por_familia, version_map)
-        _registrar_paso(db, id_solicitud, 2, "Motor de cálculo", "EJECUTAR_CALCULO",
-                        "EN_APROBACION", None, user["id_usuario"] if user else None,
-                        nivel="determinacion", tipo_evento="CALCULO_EJECUTADO",
-                        metadata={"articulos": len(agregados), "familias": len(por_familia)})
-        db.commit()
-    return {
-        "id_solicitud": id_solicitud,
-        "persistido": persistir,
-        "calculados": calculados,
-        "articulos": listar_articulos(db, id_solicitud) if persistir else agregados,
-    }
-
-
-def actualizar_articulo(db: Session, id_solicitud: int, id_articulo: int, body,
-                        user: dict | None = None) -> dict:
-    sol = _sol_or_404(db, id_solicitud)
-    if user is not None:
-        validar_scope(db, user, id_solicitud)
-    art = _row(db, """
-        SELECT id_articulo, unidad_de_medida FROM rida.cat_articulo
-        WHERE id_articulo = :id
-    """, {"id": id_articulo})
-    if not art:
-        raise HTTPException(status_code=404, detail=f"Artículo {id_articulo} no encontrado")
-    ex = _row(db, """
-        SELECT id_solicitud_articulo FROM rida.solicitud_articulo
-        WHERE id_solicitud = :id AND id_articulo = :art
-    """, {"id": id_solicitud, "art": id_articulo})
-    if ex:
-        sets, params = ["fuente = 'manual'", "fecha = CURRENT_TIMESTAMP"], \
-                       {"id": id_solicitud, "art": id_articulo}
-        if body.cantidad is not None:
-            sets.append("cantidad = :cant")
-            params["cant"] = body.cantidad
-        if body.aprobado is not None:
-            sets.append("aprobado = :aprob")
-            params["aprob"] = body.aprobado
-        if body.observaciones is not None:
-            sets.append("observaciones = :obs")
-            params["obs"] = body.observaciones
-        db.execute(text(
-            f"UPDATE rida.solicitud_articulo SET {', '.join(sets)} "
-            f"WHERE id_solicitud = :id AND id_articulo = :art"), params)
-    else:
-        db.execute(text("""
-            INSERT INTO rida.solicitud_articulo
-                (id_solicitud, id_articulo, cantidad, unidad, aprobado, fuente, observaciones)
-            VALUES (:id, :art, :cant, :uni, COALESCE(:aprob, FALSE), 'manual', :obs)
-        """), {"id": id_solicitud, "art": id_articulo, "cant": body.cantidad or 0,
-               "uni": art["unidad_de_medida"], "aprob": body.aprobado,
-               "obs": body.observaciones})
-    _registrar_paso(db, id_solicitud, 2, "Ajuste manual de artículo", "ACTUALIZAR_ARTICULO",
-                    sol["etapa"], body.observaciones,
-                    user["id_usuario"] if user else id_usuario, nivel="determinacion",
-                    tipo_evento="ARTICULO_ACTUALIZADO",
-                    metadata={"id_articulo": id_articulo, "cantidad": body.cantidad})
-    db.commit()
-    return next((a for a in listar_articulos(db, id_solicitud)
-                 if a["id_articulo"] == id_articulo), None)
 
 
 def autorizar_ayuda(db: Session, id_solicitud: int, id_usuario: int,
@@ -1070,844 +919,6 @@ def cerrar_ayuda(db: Session, id_solicitud: int, id_usuario: int,
 
 
 # ============================================================================
-#  CRUD de reglas del motor por KITS (§2.6)
-# ============================================================================
-
-_SQL_REGLA_BASE = """
-    SELECT k.id_regla, k.nombre_regla, k.criterio_aplicacion,
-           k.rango_edad_min_dias, k.rango_edad_max_dias, k.requiere_gestante,
-           k.requiere_discapacidad, k.sexo, k.dias_duracion, k.redondeo,
-           k.prioridad, k.activo, k.orden, k.estado, k.fecha_creacion,
-           k.fecha_modificacion,
-           COALESCE((SELECT MAX(v.numero_version)
-                     FROM rida.regla_calculo_version v
-                     WHERE v.id_regla = k.id_regla), 0) AS version_actual
-    FROM rida.regla_calculo_kit k
-"""
-
-_COLUMNAS_REGLA = (
-    "nombre_regla", "criterio_aplicacion", "rango_edad_min_dias",
-    "rango_edad_max_dias", "requiere_gestante", "requiere_discapacidad", "sexo",
-    "dias_duracion", "redondeo", "prioridad", "activo", "orden",
-)
-
-
-def _detalles_de_regla(db: Session, id_regla: int) -> list:
-    return _rows(db, """
-        SELECT d.id_detalle_regla, d.id_articulo, d.cantidad_base_diaria,
-               d.cantidad_min, d.cantidad_max, a.nombre AS articulo,
-               a.unidad_de_medida AS unidad
-        FROM rida.detalle_parametro_kit d
-        JOIN rida.cat_articulo a ON a.id_articulo = d.id_articulo
-        WHERE d.id_regla = :id
-        ORDER BY d.id_detalle_regla
-    """, {"id": id_regla})
-
-
-def _regla_response(db: Session, id_regla: int) -> dict | None:
-    regla = _row(db, _SQL_REGLA_BASE + " WHERE k.id_regla = :id", {"id": id_regla})
-    if not regla:
-        return None
-    regla["detalles"] = _detalles_de_regla(db, id_regla)
-    return regla
-
-
-def listar_reglas(db: Session, id_articulo: int | None = None,
-                  criterio_aplicacion: str | None = None,
-                  solo_activas: bool = False,
-                  estado: str | None = None) -> list:
-    conds, params = ["1 = 1"], {}
-    if id_articulo:
-        conds.append("EXISTS (SELECT 1 FROM rida.detalle_parametro_kit d "
-                     "WHERE d.id_regla = k.id_regla AND d.id_articulo = :art)")
-        params["art"] = id_articulo
-    if criterio_aplicacion:
-        conds.append("k.criterio_aplicacion = :crit")
-        params["crit"] = criterio_aplicacion
-    if solo_activas:
-        conds.append("k.activo")
-    if estado:
-        conds.append("k.estado = :estado")
-        params["estado"] = estado
-    filas = _rows(db, f"{_SQL_REGLA_BASE} WHERE {' AND '.join(conds)} "
-                      "ORDER BY k.orden, k.prioridad, k.id_regla", params)
-    for f in filas:
-        f["detalles"] = _detalles_de_regla(db, f["id_regla"])
-    return filas
-
-
-def _validar_detalles(db: Session, detalles) -> None:
-    if not detalles:
-        raise HTTPException(status_code=422, detail="El kit debe tener al menos un artículo")
-    vistos = set()
-    for i, d in enumerate(detalles):
-        if not _row(db, "SELECT 1 AS ok FROM rida.cat_articulo WHERE id_articulo = :id",
-                    {"id": d.id_articulo}):
-            raise HTTPException(status_code=409,
-                                detail=f"detalles[{i}]: artículo {d.id_articulo} no existe")
-        if d.id_articulo in vistos:
-            raise HTTPException(status_code=409,
-                                detail=f"detalles[{i}]: artículo {d.id_articulo} repetido en el kit")
-        vistos.add(d.id_articulo)
-        if d.cantidad_max is not None and d.cantidad_min is not None \
-                and d.cantidad_max < d.cantidad_min:
-            raise HTTPException(
-                status_code=400,
-                detail=f"detalles[{i}]: cantidad_max no puede ser menor que cantidad_min")
-
-
-def _validar_regla(db: Session, body) -> None:
-    _validar_detalles(db, body.detalles)
-    for err in motor.validar_criterio(body.model_dump()):
-        raise HTTPException(status_code=422, detail=err)
-
-
-def crear_regla(db: Session, body) -> dict:
-    _validar_regla(db, body)
-    try:
-        rid = db.execute(text("""
-            INSERT INTO rida.regla_calculo_kit
-                (nombre_regla, criterio_aplicacion, rango_edad_min_dias,
-                 rango_edad_max_dias, requiere_gestante, requiere_discapacidad,
-                 sexo, dias_duracion, redondeo, prioridad, activo, orden, estado)
-            VALUES (:nombre, :criterio, :emin, :emax, :gestante, :disc, :sexo,
-                    :dias, :redondeo, :prioridad, :activo, :orden, 'borrador')
-            RETURNING id_regla
-        """), {"nombre": body.nombre_regla, "criterio": body.criterio_aplicacion,
-               "emin": body.rango_edad_min_dias, "emax": body.rango_edad_max_dias,
-               "gestante": body.requiere_gestante, "disc": body.requiere_discapacidad,
-               "sexo": body.sexo, "dias": body.dias_duracion,
-               "redondeo": body.redondeo, "prioridad": body.prioridad,
-               "activo": body.activo, "orden": body.orden}).scalar()
-        for d in body.detalles:
-            db.execute(text("""
-                INSERT INTO rida.detalle_parametro_kit
-                    (id_regla, id_articulo, cantidad_base_diaria, cantidad_min, cantidad_max)
-                VALUES (:reg, :art, :base, :mini, :maxi)
-            """), {"reg": rid, "art": d.id_articulo, "base": d.cantidad_base_diaria,
-                   "mini": d.cantidad_min, "maxi": d.cantidad_max})
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(status_code=400, detail="No se pudo crear la regla kit")
-    return _regla_response(db, rid)
-
-
-def actualizar_regla(db: Session, id_regla: int, body) -> dict:
-    actual = _regla_response(db, id_regla)
-    if not actual:
-        raise HTTPException(status_code=404, detail=f"Regla {id_regla} no encontrada")
-    cambios = body.model_dump(exclude_unset=True)
-    detalles = body.detalles
-    cambios.pop("detalles", None)
-    if not cambios and detalles is None:
-        raise HTTPException(status_code=400, detail="Nada que actualizar")
-    fusion = {k: actual[k] for k in ("criterio_aplicacion", "rango_edad_min_dias",
-                                     "rango_edad_max_dias", "requiere_gestante",
-                                     "requiere_discapacidad", "sexo")}
-    fusion.update({k: v for k, v in cambios.items() if k in fusion})
-    for err in motor.validar_criterio(fusion):
-        raise HTTPException(status_code=422, detail=err)
-    if detalles is not None:
-        _validar_detalles(db, detalles)
-    columnas = {k: v for k, v in cambios.items() if k in _COLUMNAS_REGLA}
-    if columnas or detalles is not None:
-        # v2.58.0: editar una regla PUBLICADA la devuelve a 'borrador' — la
-        # configuración publicada es inmutable (versiones); hay que volver a
-        # publicar para que el motor vuelva a usarla.
-        if actual["estado"] == "publicada":
-            columnas = dict(columnas)
-            columnas["estado"] = "borrador"
-        if columnas:
-            sets, params = [], {"id": id_regla}
-            for campo, valor in columnas.items():
-                sets.append(f"{campo} = :{campo}")
-                params[campo] = valor
-            sets.append("fecha_modificacion = CURRENT_TIMESTAMP")
-            db.execute(text(
-                f"UPDATE rida.regla_calculo_kit SET {', '.join(sets)} WHERE id_regla = :id"),
-                params)
-        if detalles is not None:
-            db.execute(text("DELETE FROM rida.detalle_parametro_kit WHERE id_regla = :id"),
-                       {"id": id_regla})
-            for d in detalles:
-                db.execute(text("""
-                    INSERT INTO rida.detalle_parametro_kit
-                        (id_regla, id_articulo, cantidad_base_diaria, cantidad_min, cantidad_max)
-                    VALUES (:reg, :art, :base, :mini, :maxi)
-                """), {"reg": id_regla, "art": d.id_articulo, "base": d.cantidad_base_diaria,
-                       "mini": d.cantidad_min, "maxi": d.cantidad_max})
-        db.commit()
-    return _regla_response(db, id_regla)
-
-
-def eliminar_regla(db: Session, id_regla: int) -> None:
-    if not _regla_response(db, id_regla):
-        raise HTTPException(status_code=404, detail=f"Regla {id_regla} no encontrada")
-    ref = _row(db, """
-        SELECT COUNT(*) AS c FROM rida.solicitud_articulo WHERE id_regla = :id
-    """, {"id": id_regla})
-    if ref["c"] > 0:
-        raise HTTPException(
-            status_code=409,
-            detail=f"La regla tiene {ref['c']} artículo(s) generados; "
-                   f"desactívela (activo=false) en lugar de eliminarla")
-    hist = _row(db, """
-        SELECT COUNT(*) AS c FROM rida.ejecucion_calculo_detalle WHERE id_regla = :id
-    """, {"id": id_regla})
-    if hist["c"] > 0:
-        raise HTTPException(
-            status_code=409,
-            detail=f"La regla aparece en {hist['c']} detalle(s) de ejecuciones "
-                   f"del motor; desactívela (activo=false) en lugar de eliminarla")
-    db.execute(text("DELETE FROM rida.regla_calculo_kit WHERE id_regla = :id"), {"id": id_regla})
-    db.commit()
-
-
-# ============================================================================
-#  Ciclo de vida de reglas (v2.58.0): validar / simular / publicar / versiones
-# ============================================================================
-
-def get_regla(db: Session, id_regla: int) -> dict:
-    regla = _regla_response(db, id_regla)
-    if not regla:
-        raise HTTPException(status_code=404, detail=f"Regla {id_regla} no encontrada")
-    return regla
-
-
-def _validar_estructura_regla(db: Session, regla: dict) -> dict:
-    """Estructura + parámetros de una regla (contrato /validar).
-
-    Devuelve {valida, errores, advertencias, resumen}; NO lanza excepciones.
-    """
-    errores: list[str] = []
-    advertencias: list[str] = []
-
-    if not (regla.get("nombre_regla") or "").strip():
-        errores.append("nombre_regla es obligatorio")
-    if not regla["detalles"]:
-        errores.append("El kit debe tener al menos un artículo")
-
-    vistos: set[int] = set()
-    for i, d in enumerate(regla["detalles"]):
-        art = _row(db, """
-            SELECT nombre, activo FROM rida.cat_articulo WHERE id_articulo = :id
-        """, {"id": d["id_articulo"]})
-        if not art:
-            errores.append(f"detalles[{i}]: artículo {d['id_articulo']} no existe en el catálogo")
-            continue
-        if not art["activo"]:
-            errores.append(f"detalles[{i}]: artículo {d['id_articulo']} "
-                           f"({art['nombre']}) no está habilitado")
-        if d["id_articulo"] in vistos:
-            errores.append(f"detalles[{i}]: artículo {d['id_articulo']} repetido en el kit")
-        vistos.add(d["id_articulo"])
-        if (d.get("cantidad_max") is not None and d.get("cantidad_min") is not None
-                and float(d["cantidad_max"]) < float(d["cantidad_min"])):
-            errores.append(f"detalles[{i}]: cantidad_max no puede ser menor que cantidad_min")
-        if float(d["cantidad_base_diaria"]) <= 0:
-            errores.append(f"detalles[{i}]: cantidad_base_diaria debe ser mayor que cero")
-
-    for err in motor.validar_criterio(regla):
-        errores.append(err)
-
-    if regla.get("dias_duracion") is None:
-        advertencias.append("sin dias_duracion: la cantidad se calcula POR DÍA")
-    if all(d.get("cantidad_min") is None and d.get("cantidad_max") is None
-           for d in regla["detalles"]):
-        advertencias.append("sin acotaciones cantidad_min/cantidad_max en los artículos")
-    if regla.get("estado") == "publicada":
-        advertencias.append("la regla ya está publicada: editarla la devolverá a borrador")
-
-    resumen = {
-        "id_regla": regla.get("id_regla"),
-        "nombre_regla": regla.get("nombre_regla"),
-        "criterio_aplicacion": regla.get("criterio_aplicacion"),
-        "estado": regla.get("estado"),
-        "version_actual": regla.get("version_actual"),
-        "dias_duracion": regla.get("dias_duracion"),
-        "redondeo": regla.get("redondeo"),
-        "articulos": [d["articulo"] for d in regla["detalles"]],
-    }
-    return {"valida": not errores, "errores": errores,
-            "advertencias": advertencias, "resumen": resumen}
-
-
-def validar_regla(db: Session, id_regla: int) -> dict:
-    regla = _regla_response(db, id_regla)
-    if not regla:
-        raise HTTPException(status_code=404, detail=f"Regla {id_regla} no encontrada")
-    resultado = _validar_estructura_regla(db, regla)
-    if not resultado["valida"]:
-        raise HTTPException(status_code=422, detail=resultado)
-    return resultado
-
-
-def simular_regla(db: Session, id_regla: int, body) -> dict:
-    """Fórmula unitaria de la regla SIN persistir (población sintética).
-
-    cantidad = clamp(redondeo(cantidad_base × dias × poblacion), min, max)
-    por artículo; nada toca la base de datos.
-    """
-    regla = _regla_response(db, id_regla)
-    if not regla:
-        raise HTTPException(status_code=404, detail=f"Regla {id_regla} no encontrada")
-    poblacion = body.poblacion if (body and body.poblacion) else 1
-    dias = (body.dias_duracion if (body and body.dias_duracion is not None)
-            else regla["dias_duracion"]) or 1
-    if body and body.detalles:
-        entradas = []
-        for d in body.detalles:
-            art = _row(db, """
-                SELECT nombre, unidad_de_medida FROM rida.cat_articulo
-                WHERE id_articulo = :id
-            """, {"id": d.id_articulo})
-            if not art:
-                raise HTTPException(status_code=404,
-                                    detail=f"Artículo {d.id_articulo} no existe")
-            entradas.append({"id_articulo": d.id_articulo, "articulo": art["nombre"],
-                             "unidad": art["unidad_de_medida"],
-                             "cantidad_base_diaria": d.cantidad_base_diaria,
-                             "cantidad_min": d.cantidad_min, "cantidad_max": d.cantidad_max})
-    else:
-        entradas = [{"id_articulo": d["id_articulo"], "articulo": d["articulo"],
-                     "unidad": d["unidad"], "cantidad_base_diaria": d["cantidad_base_diaria"],
-                     "cantidad_min": d["cantidad_min"], "cantidad_max": d["cantidad_max"]}
-                    for d in regla["detalles"]]
-
-    resultado = []
-    for d in entradas:
-        cantidad = float(d["cantidad_base_diaria"]) * dias * poblacion
-        cantidad = motor._redondear(cantidad, regla["redondeo"])
-        if d["cantidad_max"] is not None and cantidad > float(d["cantidad_max"]):
-            cantidad = float(d["cantidad_max"])
-        if d["cantidad_min"] is not None and cantidad < float(d["cantidad_min"]):
-            cantidad = float(d["cantidad_min"])
-        resultado.append({"id_articulo": d["id_articulo"], "articulo": d["articulo"],
-                          "cantidad": cantidad, "unidad": d["unidad"]})
-    return {
-        "simulacion": True,
-        "regla": {"id_regla": regla["id_regla"], "nombre_regla": regla["nombre_regla"],
-                  "criterio_aplicacion": regla["criterio_aplicacion"],
-                  "estado": regla["estado"]},
-        "resultado": resultado,
-        "poblacion": poblacion,
-        "dias_duracion": dias,
-        "persistido_como_necesidad": False,
-    }
-
-
-def _snapshot_regla(regla: dict) -> dict:
-    """Configuración exacta de la regla (columnas + detalles) para la versión."""
-    snap = {c: regla[c] for c in motor.CAMPOS_KIT_JSON}
-    snap["estado"] = "publicada"
-    snap["detalles"] = [{
-        "id_articulo": d["id_articulo"],
-        "cantidad_base_diaria": float(d["cantidad_base_diaria"]),
-        "cantidad_min": float(d["cantidad_min"]) if d["cantidad_min"] is not None else None,
-        "cantidad_max": float(d["cantidad_max"]) if d["cantidad_max"] is not None else None,
-    } for d in regla["detalles"]]
-    return snap
-
-
-def publicar_regla(db: Session, id_regla: int, body, id_usuario: int | None = None) -> dict:
-    """Publica una regla: crea la versión inmutable y activa para el motor.
-
-    Exige {confirmar: true} y que la regla supere la validación (422 si no).
-    Publicar una regla ya publicada es 409: edítela (vuelve a borrador) y
-    vuelva a publicar para generar una versión nueva.
-    """
-    if not (body and body.confirmar is True):
-        raise HTTPException(status_code=400,
-                            detail='Debe confirmar la publicación con {"confirmar": true}')
-    regla = _regla_response(db, id_regla)
-    if not regla:
-        raise HTTPException(status_code=404, detail=f"Regla {id_regla} no encontrada")
-    validacion = _validar_estructura_regla(db, regla)
-    if not validacion["valida"]:
-        raise HTTPException(status_code=422, detail=validacion)
-    if regla["estado"] == "publicada":
-        raise HTTPException(
-            status_code=409,
-            detail=f"La regla {id_regla} ya está publicada (versión "
-                   f"{regla['version_actual']}); edítela —vuelve a borrador— y "
-                   f"publique de nuevo para generar otra versión")
-
-    num = db.execute(text("""
-        INSERT INTO rida.regla_calculo_version
-            (id_regla, numero_version, configuracion_json, publicado_por)
-        SELECT :id, COALESCE(MAX(numero_version), 0) + 1,
-               CAST(:snap AS jsonb), :usr
-        FROM rida.regla_calculo_version WHERE id_regla = :id
-        RETURNING numero_version
-    """), {"id": id_regla, "snap": json.dumps(_snapshot_regla(regla), default=str),
-           "usr": id_usuario}).scalar()
-    db.execute(text("""
-        UPDATE rida.regla_calculo_kit SET estado = 'publicada',
-               fecha_modificacion = CURRENT_TIMESTAMP
-        WHERE id_regla = :id
-    """), {"id": id_regla})
-    db.commit()
-    return {"publicada": True, "regla_id": id_regla, "version": num, "estado": "publicada"}
-
-
-def listar_versiones(db: Session, id_regla: int) -> list:
-    if not _row(db, "SELECT 1 AS ok FROM rida.regla_calculo_kit WHERE id_regla = :id",
-                {"id": id_regla}):
-        raise HTTPException(status_code=404, detail=f"Regla {id_regla} no encontrada")
-    return _rows(db, """
-        SELECT v.id_version, v.id_regla, v.numero_version, v.configuracion_json,
-               v.fecha_publicacion, v.publicado_por
-        FROM rida.regla_calculo_version v
-        WHERE v.id_regla = :id
-        ORDER BY v.numero_version DESC
-    """, {"id": id_regla})
-
-
-# ============================================================================
-#  Ejecuciones del motor (v2.58.0): POST /calculos + consultas
-# ============================================================================
-
-def crear_calculo(db: Session, body, user: dict | None = None) -> dict:
-    """POST /calculos: ejecuta el motor para un expediente.
-
-    - modo 'previsualizacion': calcula (por familia y total) SIN persistir y
-      SIN dejar historial (calculo_id = null).
-    - modo 'operativo': exige etapa EN_APROBACION, hace el upsert de
-      solicitud_articulo (mismas reglas de siempre) y REGISTRA la ejecución
-      (cabecera + detalle por familia, con la versión exacta de cada regla).
-    - reglas[] permite fijar la versión exacta a ejecutar: una versión antigua
-      se ejecuta desde su snapshot JSONB (reproducibilidad histórica).
-    """
-    sol = _sol_or_404(db, body.id_solicitud)
-    if user is not None:
-        validar_scope(db, user, body.id_solicitud)
-    operativo = body.modo == "operativo"
-    if operativo and body.familias:
-        raise HTTPException(
-            status_code=400,
-            detail="familias[] solo se admite en modo previsualizacion: el modo "
-                   "operativo calcula TODAS las familias del evento")
-    if operativo and sol["etapa"] != "EN_APROBACION":
-        raise HTTPException(
-            status_code=409,
-            detail=f"El modo operativo exige etapa EN_APROBACION (actual: {sol['etapa']})")
-
-    kits_inyectados: list[dict] | None = None
-    version_map: dict[int, int] = {}
-    if body.reglas:
-        kits_inyectados = []
-        for r in body.reglas:
-            regla = _row(db, _SQL_REGLA_BASE + " WHERE k.id_regla = :id", {"id": r.id_regla})
-            if not regla:
-                raise HTTPException(status_code=404, detail=f"Regla {r.id_regla} no encontrada")
-            if regla["estado"] != "publicada":
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"La regla {r.id_regla} está en borrador; publíquela para ejecutarla")
-            if r.numero_version is None:
-                v = _ultima_version(db, r.id_regla)
-                if not v:
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"La regla {r.id_regla} no tiene versiones publicadas")
-            else:
-                v = _row(db, """
-                    SELECT id_version, numero_version, configuracion_json
-                    FROM rida.regla_calculo_version
-                    WHERE id_regla = :id AND numero_version = :nv
-                """, {"id": r.id_regla, "nv": r.numero_version})
-                if not v:
-                    raise HTTPException(
-                        status_code=404,
-                        detail=f"La regla {r.id_regla} no tiene la versión {r.numero_version}")
-            version_map[r.id_regla] = v["id_version"]
-            kits_inyectados.extend(
-                motor._kits_desde_snapshot(db, r.id_regla, v["configuracion_json"]))
-
-    if body.familias:
-        validas = {x["id_familia"] for x in _rows(db, """
-            SELECT f.id_familia FROM rida.familia f
-            JOIN rida.formulario_rida fr ON fr.id_formulario = f.id_formulario
-            WHERE fr.id_evento_rida = :ev AND f.id_familia = ANY(:fams)
-        """, {"ev": sol["id_evento_rida"], "fams": body.familias})}
-        faltan = [f for f in body.familias if f not in validas]
-        if faltan:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Familias inexistentes o fuera del expediente: {faltan}")
-
-    calculados, por_familia = motor.ejecutar_kits_completo(
-        db, sol["id_evento_rida"], kits=kits_inyectados,
-        id_familias=body.familias, con_desglose=True)
-    if not version_map:
-        for rid in {c["id_regla"] for c in calculados}:
-            v = _ultima_version(db, rid)
-            if v:
-                version_map[rid] = v["id_version"]
-    agregados = motor.agrupar_calculados(calculados)
-
-    res_map: dict[int, list] = {}
-    for f in por_familia:
-        res_map.setdefault(f["id_familia"], []).append({
-            "id_regla": f["id_regla"], "id_articulo": f["id_articulo"],
-            "articulo": f["articulo"], "cantidad": f["cantidad"], "unidad": f["unidad"]})
-    resultados = [{"id_familia": fid, "articulos": arts} for fid, arts in res_map.items()]
-
-    id_calculo = None
-    if operativo:
-        _persistir_agregados(db, body.id_solicitud, agregados, body.forzar)
-        id_usuario = user["id_usuario"] if user else None
-        id_calculo = _registrar_ejecucion(
-            db, body.id_solicitud, id_usuario, por_familia, version_map)
-        db.commit()
-
-    return {
-        "calculo_id": id_calculo,
-        "estado": "completado",
-        "modo": body.modo,
-        "id_solicitud": body.id_solicitud,
-        "resultados": resultados,
-        "articulos": agregados,
-        "inventario_consultado": False,
-        "necesidades_registradas": operativo,
-    }
-
-
-def _calculo_cabecera(db: Session, id_calculo, user: dict | None) -> dict:
-    """Cabecera de una ejecución + chequeo de scope sobre su solicitud."""
-    cab = _row(db, """
-        SELECT e.id_calculo, e.id_solicitud, e.modo, e.estado,
-               e.fecha_ejecucion, e.id_usuario,
-               (SELECT COUNT(*) FROM rida.ejecucion_calculo_detalle d
-                 WHERE d.id_calculo = e.id_calculo) AS total_detalles,
-               (SELECT COUNT(DISTINCT d.id_familia) FROM rida.ejecucion_calculo_detalle d
-                 WHERE d.id_calculo = e.id_calculo) AS total_familias
-        FROM rida.ejecucion_calculo e
-        WHERE e.id_calculo = :id
-    """, {"id": id_calculo})
-    if not cab:
-        raise HTTPException(status_code=404,
-                            detail=f"Ejecución {id_calculo} no encontrada")
-    if user is not None:
-        validar_scope(db, user, cab["id_solicitud"])
-    cab["id_calculo"] = str(cab["id_calculo"])
-    return cab
-
-
-def get_calculo(db: Session, id_calculo, user: dict | None = None) -> dict:
-    return _calculo_cabecera(db, id_calculo, user)
-
-
-def get_calculo_detalle(db: Session, id_calculo, user: dict | None = None) -> list:
-    _calculo_cabecera(db, id_calculo, user)
-    filas = _rows(db, """
-        SELECT d.id_detalle, d.id_calculo, d.id_familia, d.id_regla, d.id_version,
-               d.id_articulo, a.nombre AS articulo,
-               d.cantidad_calculada, d.unidad_medida
-        FROM rida.ejecucion_calculo_detalle d
-        JOIN rida.cat_articulo a ON a.id_articulo = d.id_articulo
-        WHERE d.id_calculo = :id
-        ORDER BY d.id_familia, d.id_regla, d.id_detalle
-    """, {"id": id_calculo})
-    for f in filas:
-        f["id_calculo"] = str(f["id_calculo"])
-    return filas
-
-
-def listar_calculos(db: Session, id_solicitud: int, user: dict | None,
-                    limit: int = 100, skip: int = 0, todos: bool = False
-                    ) -> tuple[list, int]:
-    """Historial de ejecuciones de un expediente (recientes primero)."""
-    _sol_or_404(db, id_solicitud)
-    if user is not None:
-        validar_scope(db, user, id_solicitud)
-    page = "" if todos else " LIMIT :limit OFFSET :skip"
-    params = {"id": id_solicitud}
-    if not todos:
-        params.update({"limit": limit, "skip": skip})
-    filas = _rows(db, f"""
-        SELECT e.id_calculo, e.id_solicitud, e.modo, e.estado, e.fecha_ejecucion,
-               e.id_usuario,
-               (SELECT COUNT(*) FROM rida.ejecucion_calculo_detalle d
-                 WHERE d.id_calculo = e.id_calculo) AS total_detalles,
-               (SELECT COUNT(DISTINCT d.id_familia)
-                  FROM rida.ejecucion_calculo_detalle d
-                 WHERE d.id_calculo = e.id_calculo) AS total_familias
-        FROM rida.ejecucion_calculo e
-        WHERE e.id_solicitud = :id
-        ORDER BY e.fecha_ejecucion DESC{page}
-    """, params)
-    for f in filas:
-        f["id_calculo"] = str(f["id_calculo"])
-    total = _row(db, """
-        SELECT COUNT(*) AS total FROM rida.ejecucion_calculo WHERE id_solicitud = :id
-    """, {"id": id_solicitud})["total"]
-    return filas, total
-
-
-# ============================================================================
-#  Motor de NECESIDADES (v2.61.0): CRUD de reglas + preview/persistencia
-# ============================================================================
-
-_COLUMNAS_REGLA_NECESIDAD = (
-    "nombre", "criterio_aplicacion", "id_categoria_ayuda", "id_articulo",
-    "cantidad_base", "dias_duracion", "condiciones", "prioridad", "orden",
-    "activo",
-)
-
-_SQL_REGLA_NECESIDAD = """
-    SELECT r.id_regla_necesidad, r.nombre, r.criterio_aplicacion,
-           r.id_categoria_ayuda, c.nombre AS categoria,
-           r.id_articulo, a.nombre AS articulo, a.unidad_de_medida AS unidad,
-           r.cantidad_base, r.dias_duracion, r.condiciones,
-           r.prioridad, r.orden, r.activo,
-           r.fecha_creacion, r.fecha_modificacion
-    FROM rida.regla_necesidad r
-    JOIN rida.cat_articulo a ON a.id_articulo = r.id_articulo
-    JOIN rida.cat_categoria_ayuda c
-      ON c.id_categoria_ayuda = r.id_categoria_ayuda
-"""
-
-
-def _regla_necesidad_response(db: Session, id_regla: int) -> dict | None:
-    return _row(db, _SQL_REGLA_NECESIDAD +
-                " WHERE r.id_regla_necesidad = :id", {"id": id_regla})
-
-
-def listar_reglas_necesidad(db: Session, *, activo: bool | None = None,
-                            criterio_aplicacion: str | None = None,
-                            id_categoria_ayuda: int | None = None) -> list:
-    conds, params = ["1 = 1"], {}
-    if activo is not None:
-        conds.append("r.activo = :activo")
-        params["activo"] = activo
-    if criterio_aplicacion:
-        conds.append("r.criterio_aplicacion = :crit")
-        params["crit"] = criterio_aplicacion
-    if id_categoria_ayuda:
-        conds.append("r.id_categoria_ayuda = :cat")
-        params["cat"] = id_categoria_ayuda
-    return _rows(db, _SQL_REGLA_NECESIDAD + " WHERE " + " AND ".join(conds) +
-                 " ORDER BY r.orden, r.prioridad, r.id_regla_necesidad", params)
-
-
-def get_regla_necesidad(db: Session, id_regla: int) -> dict:
-    regla = _regla_necesidad_response(db, id_regla)
-    if not regla:
-        raise HTTPException(status_code=404,
-                            detail=f"Regla de necesidad {id_regla} no encontrada")
-    return regla
-
-
-def _validar_regla_necesidad(db: Session, data: dict) -> None:
-    id_categoria = data["id_categoria_ayuda"]
-    id_articulo = data["id_articulo"]
-    cat = _row(db, """
-        SELECT 1 AS ok FROM rida.cat_categoria_ayuda
-        WHERE id_categoria_ayuda = :id
-    """, {"id": id_categoria})
-    if not cat:
-        raise HTTPException(status_code=400,
-                            detail=f"La categoría {id_categoria} no existe")
-    art = _row(db, """
-        SELECT id_categoria_ayuda FROM rida.cat_articulo
-        WHERE id_articulo = :id
-    """, {"id": id_articulo})
-    if not art:
-        raise HTTPException(status_code=400,
-                            detail=f"El artículo {id_articulo} no existe")
-    if art["id_categoria_ayuda"] != id_categoria:
-        raise HTTPException(
-            status_code=400,
-            detail=f"El artículo {id_articulo} no pertenece a la categoría "
-                   f"{id_categoria}")
-    for err in motor_necesidades.validar_condiciones(
-            data["criterio_aplicacion"], data.get("condiciones")):
-        raise HTTPException(status_code=422, detail=err)
-
-
-def _condiciones_json(condiciones) -> str:
-    if condiciones is None:
-        condiciones = {}
-    if hasattr(condiciones, "model_dump"):
-        condiciones = condiciones.model_dump(exclude_none=True)
-    return json.dumps(condiciones)
-
-
-def crear_regla_necesidad(db: Session, body) -> dict:
-    data = body.model_dump()
-    data["condiciones"] = body.condiciones.model_dump(exclude_none=True)
-    _validar_regla_necesidad(db, data)
-    try:
-        rid = db.execute(text("""
-            INSERT INTO rida.regla_necesidad
-                (nombre, criterio_aplicacion, id_categoria_ayuda, id_articulo,
-                 cantidad_base, dias_duracion, condiciones, prioridad, orden,
-                 activo)
-            VALUES (:nombre, :criterio, :cat, :art, :base, :dias,
-                    CAST(:cond AS jsonb), :pri, :orden, :activo)
-            RETURNING id_regla_necesidad
-        """), {"nombre": data["nombre"],
-               "criterio": data["criterio_aplicacion"],
-               "cat": data["id_categoria_ayuda"],
-               "art": data["id_articulo"],
-               "base": data["cantidad_base"],
-               "dias": data["dias_duracion"],
-               "cond": _condiciones_json(data["condiciones"]),
-               "pri": data["prioridad"], "orden": data["orden"],
-               "activo": data["activo"]}).scalar()
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(status_code=400,
-                            detail="No se pudo crear la regla de necesidad")
-    return _regla_necesidad_response(db, rid)
-
-
-def actualizar_regla_necesidad(db: Session, id_regla: int, body) -> dict:
-    actual = get_regla_necesidad(db, id_regla)
-    cambios = body.model_dump(exclude_unset=True)
-    if not cambios:
-        raise HTTPException(status_code=400, detail="Nada que actualizar")
-    if "condiciones" in cambios and body.condiciones is not None:
-        cambios["condiciones"] = body.condiciones.model_dump(exclude_none=True)
-
-    fusion = {k: actual[k] for k in (
-        "nombre", "criterio_aplicacion", "id_categoria_ayuda", "id_articulo",
-        "cantidad_base", "dias_duracion", "condiciones", "prioridad", "orden",
-        "activo")}
-    fusion.update(cambios)
-    _validar_regla_necesidad(db, fusion)
-
-    sets, params = [], {"id": id_regla}
-    for campo in _COLUMNAS_REGLA_NECESIDAD:
-        if campo in cambios:
-            valor = cambios[campo]
-            if campo == "condiciones":
-                sets.append("condiciones = CAST(:condiciones AS jsonb)")
-                valor = _condiciones_json(valor)
-            else:
-                sets.append(f"{campo} = :{campo}")
-            params[campo] = valor
-    sets.append("fecha_modificacion = CURRENT_TIMESTAMP")
-    db.execute(text(
-        f"UPDATE rida.regla_necesidad SET {', '.join(sets)} "
-        f"WHERE id_regla_necesidad = :id"), params)
-    db.commit()
-    return _regla_necesidad_response(db, id_regla)
-
-
-def eliminar_regla_necesidad(db: Session, id_regla: int) -> None:
-    get_regla_necesidad(db, id_regla)
-    ref = _row(db, """
-        SELECT COUNT(*) AS c FROM rida.necesidad
-        WHERE id_regla_necesidad = :id
-    """, {"id": id_regla})
-    if ref["c"] > 0:
-        raise HTTPException(
-            status_code=409,
-            detail=f"La regla generó {ref['c']} necesidad(es); desactívela "
-                   f"(activo=false) en lugar de eliminarla")
-    db.execute(text("DELETE FROM rida.regla_necesidad "
-                    "WHERE id_regla_necesidad = :id"), {"id": id_regla})
-    db.commit()
-
-
-def _familias_evento(db: Session, id_evento_rida: int) -> list[int]:
-    return [r["id_familia"] for r in _rows(db, """
-        SELECT f.id_familia
-        FROM rida.familia f
-        JOIN rida.formulario_rida fr ON fr.id_formulario = f.id_formulario
-        WHERE fr.id_evento_rida = :ev
-    """, {"ev": id_evento_rida})]
-
-
-def preview_motor_necesidades(db: Session, id_solicitud: int,
-                              user: dict | None = None) -> dict:
-    """Calcula necesidades sin persistir (vista previa del frontend)."""
-    sol = _sol_or_404(db, id_solicitud)
-    if user is not None:
-        validar_scope(db, user, id_solicitud)
-    necesidades, resumen = motor_necesidades.evaluar(
-        db, sol["id_evento_rida"])
-    resumen = {**resumen, "manuales_reemplazadas": 0, "motoras_eliminadas": 0}
-    return {"id_solicitud": id_solicitud, "persistido": False,
-            "necesidades": necesidades, "resumen": resumen}
-
-
-def ejecutar_motor_necesidades(db: Session, id_solicitud: int,
-                               user: dict | None = None) -> dict:
-    """Calcula y persiste necesidades. El motor manda.
-
-    Reemplaza las necesidades MANUALES de las categorías que el motor cubre
-    para cada familia y todas las filas `fuente='motor'` previas del evento;
-    luego inserta el resultado actual. Requiere etapa ENVIADA o EN_APROBACION.
-    """
-    sol = _sol_or_404(db, id_solicitud)
-    if user is not None:
-        validar_scope(db, user, id_solicitud)
-    if sol["etapa"] not in ("ENVIADA", "EN_APROBACION"):
-        raise HTTPException(
-            status_code=409,
-            detail="El motor de necesidades solo persiste en ENVIADA o "
-                   f"EN_APROBACION (actual: {sol['etapa']})")
-
-    necesidades, resumen = motor_necesidades.evaluar(
-        db, sol["id_evento_rida"])
-    familias = _familias_evento(db, sol["id_evento_rida"])
-
-    cubiertas: dict[int, set[int]] = {}
-    for n in necesidades:
-        cubiertas.setdefault(n["id_familia"], set()).add(n["id_categoria_ayuda"])
-
-    try:
-        ids_borrar: list[int] = []
-        for id_familia, cats in cubiertas.items():
-            ids_borrar.extend(r["id_necesidad"] for r in _rows(db, """
-                SELECT id_necesidad FROM rida.necesidad
-                WHERE fuente = 'manual' AND id_familia = :fam
-                  AND id_categoria_ayuda = ANY(:cats)
-            """, {"fam": id_familia, "cats": list(cats)}))
-        motoras = _rows(db, """
-            SELECT id_necesidad FROM rida.necesidad
-            WHERE fuente = 'motor' AND id_familia = ANY(:fams)
-        """, {"fams": familias})
-        ids_borrar.extend(r["id_necesidad"] for r in motoras)
-
-        if ids_borrar:
-            # Defensivo: familia.id_necesidad es un FK legacy.
-            db.execute(text("""
-                UPDATE rida.familia SET id_necesidad = NULL
-                WHERE id_necesidad = ANY(:ids)
-            """), {"ids": ids_borrar})
-            db.execute(text("DELETE FROM rida.necesidad "
-                            "WHERE id_necesidad = ANY(:ids)"),
-                       {"ids": ids_borrar})
-
-        for n in necesidades:
-            db.execute(text("""
-                INSERT INTO rida.necesidad
-                    (id_familia, id_categoria_ayuda, id_articulo, cantidad,
-                     unidad_de_medida, prioridad, estado, fuente,
-                     id_regla_necesidad)
-                VALUES (:fam, :cat, :art, :cant, :uni, 3, FALSE, 'motor', :reg)
-            """), {"fam": n["id_familia"], "cat": n["id_categoria_ayuda"],
-                   "art": n["id_articulo"], "cant": n["cantidad"],
-                   "uni": n["unidad"], "reg": n["id_regla"]})
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-
-    resumen = {**resumen,
-               "manuales_reemplazadas": len(ids_borrar) - len(motoras),
-               "motoras_eliminadas": len(motoras)}
-    return {"id_solicitud": id_solicitud, "persistido": True,
-            "necesidades": necesidades, "resumen": resumen}
-
-
-# ============================================================================
 #  MOTOR DE ASIGNACION POR NECESIDADES FAMILIARES (v2.84.0) - REEMPLAZO OPERATIVO
 #  Fuente: rida.necesidad (empadronamiento). Sin reserva. Multinivel.
 # ============================================================================
@@ -1930,18 +941,51 @@ def _get_evento_rida_de_solicitud(db: Session, id_solicitud: int) -> dict:
 
 def listar_kits(db: Session, *, limit: int = 100, skip: int = 0, todos: bool = False,
                 id_categoria_ayuda: int | None = None, objetivo: str | None = None,
-                q: str | None = None, activo: bool | None = None
+                q: str | None = None, activo: bool | None = None,
+                alcance: str | None = None, municipio: int | None = None,
+                departamento: int | None = None, zona: int | None = None,
+                user: dict | None = None
                 ) -> tuple[list[dict], int]:
-    """Kits: si `todos=true` sin paginar (catálogo fijo). Si no, los más recientes
-    primero (fecha_creacion DESC). Filtros opcionales."""
+    """Kits: listado dinamico. Orden fecha_creacion DESC.
+    Si viene `municipio` se incluye: MUNICIPAL de ese municipio + ZONA que
+    contenga al municipio + DEPARTAMENTAL del departamento + NACIONAL."""
     where = ["1=1"]
     p: dict = {}
+    if user is not None:
+        id_rol = user.get("id_rol")
+        if id_rol == 6:
+            # rol 6 UGR Municipal: ver Municipal del usuario + Zona del usuario + Nacional
+            u_mun = user.get("id_municipio")
+            u_dep = user.get("id_departamento")
+            where.append("(k.alcance='NACIONAL' OR (k.alcance='MUNICIPAL' AND k.id_municipio=:u_mun) "
+                         "OR (k.alcance='DEPARTAMENTAL' AND k.id_departamento=:u_dep) "
+                         "OR (k.alcance='ZONA' AND k.id_zona IN (SELECT id_zona FROM rida.cat_zona_municipio WHERE id_municipio=:u_mun2)))")
+            p["u_mun"] = u_mun; p["u_dep"] = u_dep; p["u_mun2"] = u_mun
+        elif id_rol in (3, 9, 14, 15, 19):
+            u_dep = user.get("id_departamento")
+            where.append("(k.alcance='NACIONAL' OR k.alcance='ZONA' OR (k.alcance='DEPARTAMENTAL' AND k.id_departamento=:u_dep) OR k.id_municipio IN (SELECT id FROM shared.municipio WHERE id_departamento=:u_dep2))")
+            p["u_dep"] = u_dep; p["u_dep2"] = u_dep
     if activo is not None:
         where.append("k.activo = :activo")
         p["activo"] = activo
     if id_categoria_ayuda:
         where.append("k.id_categoria_ayuda = :cat")
         p["cat"] = id_categoria_ayuda
+    if alcance:
+        where.append("k.alcance = :alcance")
+        p["alcance"] = alcance
+    if municipio:
+        where.append("(k.alcance='MUNICIPAL' AND k.id_municipio = :municipio) "
+                     "OR (k.alcance='ZONA' AND k.id_zona IN (SELECT id_zona FROM rida.cat_zona_municipio WHERE id_municipio=:municipio)) "
+                     "OR (k.alcance='DEPARTAMENTAL' AND k.id_departamento = (SELECT id_departamento FROM shared.municipio WHERE id=:municipio)) "
+                     "OR k.alcance='NACIONAL'")
+        p["municipio"] = int(municipio)
+    elif departamento:
+        where.append("(k.alcance='DEPARTAMENTAL' AND k.id_departamento = :dep) OR k.alcance='NACIONAL'")
+        p["dep"] = int(departamento)
+    if zona:
+        where.append("(k.alcance='ZONA' AND k.id_zona = :zona) OR k.alcance='NACIONAL'")
+        p["zona"] = int(zona)
     if objetivo:
         where.append("k.objetivo = :objetivo")
         p["objetivo"] = objetivo
@@ -1950,13 +994,19 @@ def listar_kits(db: Session, *, limit: int = 100, skip: int = 0, todos: bool = F
         p["q"] = f"%{q}%"
     where_sql = " AND ".join(where)
     page = "" if todos else " LIMIT :limit OFFSET :skip"
-    qp = dict(p); 
+    qp = dict(p)
     if not todos:
         qp["limit"] = limit; qp["skip"] = skip
     kits = _rows(db, f"""
-        SELECT k.*, c.nombre AS categoria
+        SELECT k.*, c.nombre AS categoria,
+               m.nombre AS municipio_nombre, d.nombre AS departamento_nombre,
+               z.nombre AS zona_nombre, te.nombre AS tipo_evento_nombre
         FROM rida.cat_kit k
         LEFT JOIN rida.cat_categoria_ayuda c ON c.id_categoria_ayuda = k.id_categoria_ayuda
+        LEFT JOIN shared.municipio m ON m.id = k.id_municipio
+        LEFT JOIN shared.departamento d ON d.id = k.id_departamento
+        LEFT JOIN rida.cat_zona_geografica z ON z.id_zona = k.id_zona
+        LEFT JOIN edan.tipo_evento te ON te.id_tipo_evento = k.id_tipo_evento
         WHERE {where_sql}
         ORDER BY k.fecha_creacion DESC, k.nombre ASC
         {page}
@@ -1964,7 +1014,8 @@ def listar_kits(db: Session, *, limit: int = 100, skip: int = 0, todos: bool = F
     total = (_row(db, f"SELECT COUNT(*) AS n FROM rida.cat_kit k WHERE {where_sql}", p) or {}).get("n", 0)
     for k in kits:
         k["detalles"] = _rows(db, """
-            SELECT d.*, a.nombre AS articulo, a.unidad_de_medida, a.peso_unitario_kg, a.volumen_unitario_m3
+            SELECT d.*, a.nombre AS articulo, a.unidad_de_medida,
+                   a.peso_unitario_kg, a.volumen_unitario_m3
             FROM rida.cat_kit_detalle d
             JOIN rida.cat_articulo a ON a.id_articulo = d.id_articulo
             WHERE d.id_kit = :id AND d.activo = TRUE
@@ -1973,12 +1024,55 @@ def listar_kits(db: Session, *, limit: int = 100, skip: int = 0, todos: bool = F
     return kits, int(total)
 
 
+def _validar_kit_geo_alcance(data: dict) -> None:
+    a = data.get("alcance") or "NACIONAL"
+    if a == 'MUNICIPAL' and not data.get("id_municipio"):
+        raise HTTPException(status_code=422, detail="alcance MUNICIPAL exige id_municipio")
+    if a == 'DEPARTAMENTAL' and not data.get("id_departamento"):
+        raise HTTPException(status_code=422, detail="alcance DEPARTAMENTAL exige id_departamento")
+    if a == 'ZONA' and not data.get("id_zona"):
+        raise HTTPException(status_code=422, detail="alcance ZONA exige id_zona")
+    if a == 'NACIONAL' and any(data.get(k) for k in ("id_municipio","id_departamento","id_zona")):
+        raise HTTPException(status_code=422, detail="alcance NACIONAL no admite id_municipio/id_departamento/id_zona")
+
+
+def _validar_scope_kit_usuario(user: dict, data: dict, kit_actual: dict | None = None) -> None:
+    if not user:
+        return
+    rol = user.get("id_rol")
+    if rol in (1, 2):
+        return
+    if rol == 6:  # UGR Municipal
+        if data.get("alcance") not in (None, "MUNICIPAL"):
+            raise HTTPException(status_code=403, detail="Rol 6 solo puede crear/editar kits de alcance MUNICIPAL")
+        u_mun = user.get("id_municipio")
+        nuevo_mun = data.get("id_municipio")
+        if nuevo_mun and u_mun and int(nuevo_mun) != int(u_mun):
+            raise HTTPException(status_code=403, detail="Rol 6 solo puede crear/editar kits de su municipio")
+        if kit_actual and int(kit_actual.get("id_municipio") or 0) != int(u_mun or 0):
+            raise HTTPException(status_code=403, detail="Rol 6 no puede modificar kits de otro municipio")
+        return
+    raise HTTPException(status_code=403, detail=f"Rol {rol} no puede escribir kits")
+
+
 def obtener_kit(db: Session, id_kit: int) -> dict:
-    kit = _row(db, "SELECT * FROM rida.cat_kit WHERE id_kit=:id", {"id": id_kit})
+    kit = _row(db, """
+        SELECT k.*, c.nombre AS categoria,
+               m.nombre AS municipio_nombre, d.nombre AS departamento_nombre,
+               z.nombre AS zona_nombre, te.nombre AS tipo_evento_nombre
+        FROM rida.cat_kit k
+        LEFT JOIN rida.cat_categoria_ayuda c ON c.id_categoria_ayuda = k.id_categoria_ayuda
+        LEFT JOIN shared.municipio m ON m.id = k.id_municipio
+        LEFT JOIN shared.departamento d ON d.id = k.id_departamento
+        LEFT JOIN rida.cat_zona_geografica z ON z.id_zona = k.id_zona
+        LEFT JOIN edan.tipo_evento te ON te.id_tipo_evento = k.id_tipo_evento
+        WHERE k.id_kit=:id
+    """, {"id": id_kit})
     if not kit:
         raise HTTPException(status_code=404, detail="Kit no encontrado")
     kit["detalles"] = _rows(db, """
-        SELECT d.*, a.nombre AS articulo, a.unidad_de_medida, a.peso_unitario_kg, a.volumen_unitario_m3
+        SELECT d.*, a.nombre AS articulo, a.unidad_de_medida,
+               a.peso_unitario_kg, a.volumen_unitario_m3
         FROM rida.cat_kit_detalle d
         JOIN rida.cat_articulo a ON a.id_articulo = d.id_articulo
         WHERE d.id_kit = :id ORDER BY d.id_kit_detalle
@@ -1986,34 +1080,65 @@ def obtener_kit(db: Session, id_kit: int) -> dict:
     return kit
 
 
-def crear_kit(db: Session, data: dict) -> dict:
+def crear_kit(db: Session, data: dict, user: dict | None = None) -> dict:
+    _validar_kit_geo_alcance(data)
+    _validar_scope_kit_usuario(user, data)
+    if not user:
+        pass
+    elif user.get("id_rol") == 6 and not data.get("id_municipio"):
+        # forzar el municipio del usuario
+        data = {**data, "id_municipio": user.get("id_municipio"), "alcance": "MUNICIPAL"}
+        _validar_kit_geo_alcance(data)
     existe = _row(db, "SELECT 1 FROM rida.cat_kit WHERE codigo=:c", {"c": data["codigo"]})
     if existe:
         raise HTTPException(status_code=409, detail=f"Ya existe un kit con codigo {data['codigo']}")
     kit = _row(db, """
-        INSERT INTO rida.cat_kit (codigo, nombre, id_categoria_ayuda, objetivo, version, base_normativa, activo)
-        VALUES (:codigo, :nombre, :id_categoria_ayuda, :objetivo, :version, :base_normativa, :activo)
+        INSERT INTO rida.cat_kit (codigo, nombre, id_categoria_ayuda, objetivo, version,
+                                   base_normativa, activo, alcance, id_municipio,
+                                   id_departamento, id_zona, id_tipo_evento, prioridad_resolucion)
+        VALUES (:codigo, :nombre, :id_categoria_ayuda, :objetivo, :version,
+                :base_normativa, :activo, :alcance, :id_municipio,
+                :id_departamento, :id_zona, :id_tipo_evento, :prioridad_resolucion)
         RETURNING *
     """, {"codigo": data["codigo"], "nombre": data["nombre"],
           "id_categoria_ayuda": data.get("id_categoria_ayuda"),
-          "objetivo": data.get("objetivo") or "POR_PERSONA",
+          "objetivo": data.get("objetivo") or "POR_FAMILIA",
           "version": data.get("version") or 1,
           "base_normativa": data.get("base_normativa"),
-          "activo": data.get("activo") if data.get("activo") is not None else True})
+          "activo": data.get("activo") if data.get("activo") is not None else True,
+          "alcance": data.get("alcance") or "NACIONAL",
+          "id_municipio": data.get("id_municipio"),
+          "id_departamento": data.get("id_departamento"),
+          "id_zona": data.get("id_zona"),
+          "id_tipo_evento": data.get("id_tipo_evento"),
+          "prioridad_resolucion": int(data.get("prioridad_resolucion") or 100)})
     for d in data.get("detalles") or []:
         db.execute(text("""
-            INSERT INTO rida.cat_kit_detalle (id_kit, id_articulo, cantidad_por_persona, unidad, condicion, activo)
-            VALUES (:id_kit, :id_articulo, :cantidad_por_persona, :unidad, :condicion, TRUE)
-            ON CONFLICT (id_kit, id_articulo, condicion) DO UPDATE SET cantidad_por_persona=EXCLUDED.cantidad_por_persona, unidad=EXCLUDED.unidad, activo=TRUE
-        """), {"id_kit": kit["id_kit"], "id_articulo": d["id_articulo"], "cantidad_por_persona": d.get("cantidad_por_persona", 0),
+            INSERT INTO rida.cat_kit_detalle (id_kit, id_articulo, cantidad_base, unidad_base,
+                                               unidad, condicion, activo)
+            VALUES (:id_kit, :id_articulo, :cantidad_base, :unidad_base,
+                    :unidad, :condicion, TRUE)
+            ON CONFLICT (id_kit, id_articulo, condicion, unidad_base)
+              DO UPDATE SET cantidad_base=EXCLUDED.cantidad_base,
+                            unidad=EXCLUDED.unidad, activo=TRUE
+        """), {"id_kit": kit["id_kit"], "id_articulo": d["id_articulo"],
+               "cantidad_base": float(d.get("cantidad_base") or 0),
+               "unidad_base": d.get("unidad_base") or "POR_FAMILIA",
                "unidad": d.get("unidad"), "condicion": d.get("condicion", "TODOS")})
     db.commit()
     return obtener_kit(db, kit["id_kit"])
 
 
-def actualizar_kit(db: Session, id_kit: int, data: dict) -> dict:
-    obtener_kit(db, id_kit)
-    campos = {k: v for k, v in data.items() if k in {"nombre","id_categoria_ayuda","objetivo","version","base_normativa","activo"} and v is not None}
+def actualizar_kit(db: Session, id_kit: int, data: dict, user: dict | None = None) -> dict:
+    actual = obtener_kit(db, id_kit)
+    _validar_scope_kit_usuario(user, data, kit_actual=actual)
+    if "alcance" in data or "id_municipio" in data or "id_departamento" in data or "id_zona" in data:
+        merged = {**actual, **data}
+        _validar_kit_geo_alcance(merged)
+    campos = {k: v for k, v in data.items()
+              if k in {"nombre","id_categoria_ayuda","objetivo","version","base_normativa",
+                        "activo","alcance","id_municipio","id_departamento","id_zona",
+                        "id_tipo_evento","prioridad_resolucion"} and v is not None}
     if campos:
         sets = ", ".join([f"{k}=:{k}" for k in campos.keys()])
         campos["id"] = id_kit
@@ -2022,27 +1147,72 @@ def actualizar_kit(db: Session, id_kit: int, data: dict) -> dict:
         db.execute(text("DELETE FROM rida.cat_kit_detalle WHERE id_kit=:id"), {"id": id_kit})
         for d in data.get("detalles") or []:
             db.execute(text("""
-                INSERT INTO rida.cat_kit_detalle (id_kit, id_articulo, cantidad_por_persona, unidad, condicion, activo)
-                VALUES (:id_kit, :id_articulo, :cantidad_por_persona, :unidad, :condicion, TRUE)
-            """), {"id_kit": id_kit, "id_articulo": d["id_articulo"], "cantidad_por_persona": d.get("cantidad_por_persona", 0),
+                INSERT INTO rida.cat_kit_detalle (id_kit, id_articulo, cantidad_base, unidad_base,
+                                                   unidad, condicion, activo)
+                VALUES (:id_kit, :id_articulo, :cantidad_base, :unidad_base,
+                        :unidad, :condicion, TRUE)
+            """), {"id_kit": id_kit, "id_articulo": d["id_articulo"],
+                   "cantidad_base": float(d.get("cantidad_base") or 0),
+                   "unidad_base": d.get("unidad_base") or "POR_FAMILIA",
                    "unidad": d.get("unidad"), "condicion": d.get("condicion", "TODOS")})
     db.commit()
     return obtener_kit(db, id_kit)
 
 
+def desactivar_kit(db: Session, id_kit: int, user: dict | None = None) -> dict:
+    actual = obtener_kit(db, id_kit)
+    _validar_scope_kit_usuario(user, {"alcance": actual.get("alcance"),
+                                        "id_municipio": actual.get("id_municipio")}, kit_actual=actual)
+    db.execute(text("UPDATE rida.cat_kit SET activo=FALSE, fecha_modificacion=NOW() WHERE id_kit=:id"),
+               {"id": id_kit})
+    db.commit()
+    return obtener_kit(db, id_kit)
+
+
+def listar_municipios_donde_aplica_kit(db: Session, id_kit: int) -> list[dict]:
+    kit = obtener_kit(db, id_kit)
+    alcance = kit.get("alcance")
+    if alcance == "NACIONAL":
+        return _rows(db, "SELECT id, nombre, id_departamento FROM shared.municipio ORDER BY nombre")
+    if alcance == "MUNICIPAL":
+        return _rows(db, "SELECT id, nombre, id_departamento FROM shared.municipio WHERE id=:m",
+                     {"m": kit["id_municipio"]})
+    if alcance == "DEPARTAMENTAL":
+        return _rows(db, "SELECT id, nombre, id_departamento FROM shared.municipio WHERE id_departamento=:d ORDER BY nombre",
+                     {"d": kit["id_departamento"]})
+    if alcance == "ZONA":
+        return _rows(db, """
+            SELECT m.id, m.nombre, m.id_departamento
+            FROM rida.cat_zona_municipio zm JOIN shared.municipio m ON m.id = zm.id_municipio
+            WHERE zm.id_zona = :z ORDER BY m.nombre
+        """, {"z": kit["id_zona"]})
+    return []
+
+
 def calcular_necesidad_kit_familia(db: Session, id_familia: int, id_kit: int) -> dict:
     kit = obtener_kit(db, id_kit)
+    conteos = motor_asignacion.contar_por_condicion(db, id_familia)
     detalle = []
     for d in kit["detalles"]:
-        personas = motor_asignacion.calcular_personas_base(db, id_familia, d.get("condicion") or "TODOS")
-        cantidad = round(float(d.get("cantidad_por_persona") or 0) * personas, 3)
+        ub = d.get("unidad_base") or "POR_FAMILIA"
+        cond = d.get("condicion") or "TODOS"
+        cb = float(d.get("cantidad_base") or 0)
+        if ub == "POR_PERSONA":
+            n_elegibles = int(conteos.get(cond) or 0)
+            cantidad = math.ceil(cb * n_elegibles)
+        else:
+            n_elegibles = int(conteos.get("TODOS") or 0)
+            cantidad = math.ceil(cb)
         detalle.append({
-            "id_articulo": d["id_articulo"], "articulo": d.get("articulo"), "condicion": d.get("condicion"),
-            "cantidad_por_persona": float(d.get("cantidad_por_persona") or 0), "personas_elegibles": personas,
-            "cantidad_sugerida": cantidad, "unidad": d.get("unidad") or d.get("unidad_de_medida"),
+            "id_articulo": d["id_articulo"], "articulo": d.get("articulo"),
+            "condicion": cond, "unidad_base": ub, "cantidad_base": cb,
+            "personas_elegibles": n_elegibles,
+            "cantidad_sugerida": cantidad,
+            "unidad": d.get("unidad") or d.get("unidad_de_medida"),
         })
-    total_personas = motor_asignacion.calcular_personas_base(db, id_familia, "TODOS")
-    return {"id_familia": id_familia, "id_kit": id_kit, "kit": kit.get("nombre"), "objetivo": kit.get("objetivo"),
+    total_personas = int(conteos.get("TODOS") or 0)
+    return {"id_familia": id_familia, "id_kit": id_kit, "kit": kit.get("nombre"),
+            "objetivo": kit.get("objetivo"), "alcance": kit.get("alcance"),
             "personas_base_familia": total_personas, "detalle": detalle}
 
 
@@ -2398,3 +1568,396 @@ def desactivar_parametro_prioridad(db: Session, id_parametro: int) -> dict:
         raise HTTPException(status_code=404, detail="Parámetro no encontrado")
     db.commit()
     return r
+
+
+
+# ============================================================================
+#  MOTOR UNICO v2.85: calcular necesidades + reportes (RIDA -> localidad)
+# ============================================================================
+
+def _validar_scope_evento_rida(db: Session, user: dict | None, id_evento_rida: int) -> dict:
+    ev = _row(db, """
+        SELECT ev.id_evento_rida, ev.codigo, e.id_municipio, e.id_departamento
+        FROM rida.evento_rida ev JOIN edan.edan e ON e.id_edan = ev.id_edan
+        WHERE ev.id_evento_rida = :id
+    """, {"id": id_evento_rida})
+    if not ev:
+        raise HTTPException(status_code=404, detail="Evento RIDA no encontrado")
+    if user is None:
+        return ev
+    rol = user.get("id_rol")
+    if rol in (1, 2, 4):  # admin/superadmin/videci nacional bypass
+        return ev
+    if rol in (3, 5, 9, 14, 15, 19):
+        if ev.get("id_departamento") and user.get("id_departamento") and int(ev["id_departamento"]) != int(user["id_departamento"]):
+            raise HTTPException(status_code=403, detail="Evento fuera del departamento del usuario")
+        return ev
+    if rol == 6:
+        if ev.get("id_municipio") and user.get("id_municipio") and int(ev["id_municipio"]) != int(user["id_municipio"]):
+            raise HTTPException(status_code=403, detail="Evento fuera del municipio del usuario")
+        return ev
+    # rol por defecto: nacional
+    return ev
+
+
+def _paginar_lista(items: list, limit: int, skip: int, todos: bool) -> list:
+    if todos:
+        return items
+    return items[skip: skip + limit] if limit else items
+
+
+def _paginar_reporte(reporte: dict, filtros: dict) -> dict:
+    """Pagina los sub-listados (familias y por_articulo) dentro de cada
+    localidad, segun limit_familias/limit_articulos/todos."""
+    if filtros.get("todos"):
+        return reporte
+    lf = int(filtros.get("limit_familias") or 20)
+    la = int(filtros.get("limit_articulos") or 50)
+    for loc in reporte.get("por_localidad", []):
+        loc["familias"] = _paginar_lista(loc.get("familias", []), lf, 0, False)
+        loc["por_articulo"] = _paginar_lista(loc.get("por_articulo", []), la, 0, False)
+        loc["totales_localidad"]["familias_devueltas"] = len(loc["familias"])
+        loc["totales_localidad"]["articulos_devueltos"] = len(loc["por_articulo"])
+    return reporte
+
+
+def calcular_necesidades_desde_kits(db: Session, body: dict, user: dict | None = None) -> dict:
+    """Etapa 1 del motor unico. NO toca stock. Opcional persist."""
+    id_ev = body.get("id_evento_rida")
+    id_sol = body.get("id_solicitud")
+    if not id_ev and id_sol:
+        ev = _get_evento_rida_de_solicitud(db, id_sol)
+        id_ev = ev["id_evento_rida"]
+    if not id_ev:
+        raise HTTPException(status_code=422, detail="Se requiere id_evento_rida o id_solicitud")
+    if user is not None:
+        _validar_scope_evento_rida(db, user, int(id_ev))
+    r = motor_asignacion.calcular_necesidades_desde_kits(
+        db,
+        id_evento_rida=int(id_ev),
+        id_municipio=body.get("id_municipio"),
+        id_departamento=body.get("id_departamento"),
+        id_edan_localidad=body.get("id_edan_localidad"),
+        id_categoria_ayuda=body.get("id_categoria_ayuda"),
+        id_kit_forzado=body.get("id_kit_forzado"),
+        resolucion_kit=body.get("resolucion_kit") or "AUTOMATICA",
+        prioridad_por_defecto=int(body.get("prioridad_por_defecto") or 2),
+        con_desglose_personas=bool(body.get("con_desglose_personas")),
+    )
+    escritas = 0
+    if body.get("persistir_en_necesidad"):
+        escritas = motor_asignacion.persistir_necesidades_kit(
+            db, r, forzar_manual=bool(body.get("forzar_manual")),
+            id_usuario=(user or {}).get("id_usuario"))
+        r["persistidas"] = escritas
+    else:
+        r["persistidas"] = None
+    r = _paginar_reporte(r, body)
+    r.pop("_lineas_planas", None)
+    return r
+
+
+# ---- Zonas geograficas ----
+
+def listar_zonas_geograficas(db: Session, solo_activos: bool = False) -> list[dict]:
+    """Catalogo: sin paginar. Incluye n_municipios."""
+    where = "WHERE z.activo = TRUE" if solo_activos else ""
+    return _rows(db, f"""
+        SELECT z.*, (SELECT COUNT(*) FROM rida.cat_zona_municipio zm WHERE zm.id_zona = z.id_zona) AS n_municipios
+        FROM rida.cat_zona_geografica z {where} ORDER BY z.codigo
+    """, {})
+
+
+def obtener_zona(db: Session, id_zona: int) -> dict:
+    z = _row(db, "SELECT * FROM rida.cat_zona_geografica WHERE id_zona=:id", {"id": id_zona})
+    if not z:
+        raise HTTPException(status_code=404, detail="Zona no encontrada")
+    z["municipios"] = _rows(db, """
+        SELECT m.id, m.nombre, m.id_departamento
+        FROM rida.cat_zona_municipio zm JOIN shared.municipio m ON m.id = zm.id_municipio
+        WHERE zm.id_zona=:id ORDER BY m.nombre
+    """, {"id": id_zona})
+    return z
+
+
+def crear_zona_geografica(db: Session, data: dict) -> dict:
+    z = _row(db, """
+        INSERT INTO rida.cat_zona_geografica (codigo, nombre, descripcion, altitud_media_m, activo)
+        VALUES (:codigo, :nombre, :descripcion, :altitud_media_m, :activo)
+        RETURNING *
+    """, {"codigo": data["codigo"], "nombre": data["nombre"],
+          "descripcion": data.get("descripcion"),
+          "altitud_media_m": data.get("altitud_media_m"),
+          "activo": data.get("activo") if data.get("activo") is not None else True})
+    for m in data.get("id_municipios") or []:
+        db.execute(text("INSERT INTO rida.cat_zona_municipio (id_zona, id_municipio) VALUES (:z,:m) ON CONFLICT DO NOTHING"),
+                   {"z": z["id_zona"], "m": int(m)})
+    db.commit()
+    return obtener_zona(db, z["id_zona"])
+
+
+def actualizar_zona_geografica(db: Session, id_zona: int, data: dict) -> dict:
+    obtener_zona(db, id_zona)
+    campos = {k: v for k, v in data.items() if k in ("nombre","descripcion","altitud_media_m","activo") and v is not None}
+    if campos:
+        sets = ", ".join(f"{k}=:{k}" for k in campos)
+        campos["id"] = id_zona
+        db.execute(text(f"UPDATE rida.cat_zona_geografica SET {sets} WHERE id_zona=:id"), campos)
+    if "id_municipios" in data and data["id_municipios"] is not None:
+        db.execute(text("DELETE FROM rida.cat_zona_municipio WHERE id_zona=:id"), {"id": id_zona})
+        for m in data["id_municipios"]:
+            db.execute(text("INSERT INTO rida.cat_zona_municipio (id_zona, id_municipio) VALUES (:z,:m) ON CONFLICT DO NOTHING"),
+                       {"z": id_zona, "m": int(m)})
+    db.commit()
+    return obtener_zona(db, id_zona)
+
+
+def desactivar_zona_geografica(db: Session, id_zona: int) -> dict:
+    obtener_zona(db, id_zona)
+    db.execute(text("UPDATE rida.cat_zona_geografica SET activo=FALSE WHERE id_zona=:id"), {"id": id_zona})
+    db.commit()
+    return obtener_zona(db, id_zona)
+
+
+def listar_municipios_de_zona(db: Session, id_zona: int) -> list[dict]:
+    obtener_zona(db, id_zona)
+    return _rows(db, """
+        SELECT m.id, m.nombre, m.id_departamento, d.nombre AS departamento
+        FROM rida.cat_zona_municipio zm
+        JOIN shared.municipio m ON m.id = zm.id_municipio
+        LEFT JOIN shared.departamento d ON d.id = m.id_departamento
+        WHERE zm.id_zona=:z ORDER BY m.nombre
+    """, {"z": id_zona})
+
+
+def asociar_municipios_zona(db: Session, id_zona: int, id_municipios: list[int]) -> dict:
+    obtener_zona(db, id_zona)
+    agregados = 0
+    for m in id_municipios or []:
+        r = db.execute(text("""
+            INSERT INTO rida.cat_zona_municipio (id_zona, id_municipio) VALUES (:z,:m)
+            ON CONFLICT DO NOTHING
+        """), {"z": id_zona, "m": int(m)}).rowcount
+        agregados += r
+    db.commit()
+    return {"id_zona": id_zona, "agregados": agregados,
+            "municipios": listar_municipios_de_zona(db, id_zona)}
+
+
+def desasociar_municipio_zona(db: Session, id_zona: int, id_municipio: int) -> dict:
+    obtener_zona(db, id_zona)
+    db.execute(text("DELETE FROM rida.cat_zona_municipio WHERE id_zona=:z AND id_municipio=:m"),
+               {"z": id_zona, "m": id_municipio})
+    db.commit()
+    return {"id_zona": id_zona, "desasociado": int(id_municipio),
+            "municipios": listar_municipios_de_zona(db, id_zona)}
+
+
+# ---- REPORTES ----
+
+def _resumen_municipio_evento(db: Session, id_evento_rida: int, id_municipio: int | None) -> dict:
+    """Almacenes municipales, departamentales y nacional con conteos."""
+    ev = _row(db, """
+        SELECT ev.id_evento_rida, ev.codigo, e.id_municipio, e.id_departamento,
+               m.nombre AS municipio_nombre, d.nombre AS departamento_nombre
+        FROM rida.evento_rida ev JOIN edan.edan e ON e.id_edan=ev.id_edan
+        LEFT JOIN shared.municipio m ON m.id = e.id_municipio
+        LEFT JOIN shared.departamento d ON d.id = e.id_departamento
+        WHERE ev.id_evento_rida=:id
+    """, {"id": id_evento_rida}) or {}
+    mun = id_municipio or ev.get("id_municipio")
+    dep = ev.get("id_departamento")
+    propios = _rows(db, """
+        SELECT a.id_almacen, a.codigo, a.nombre, a.nivel,
+               COALESCE((SELECT COUNT(DISTINCT s.id_articulo) FROM rida.almacen_stock s WHERE s.id_almacen=a.id_almacen AND s.cantidad_disponible > 0),0) AS n_articulos,
+               COALESCE((SELECT SUM(s.cantidad_disponible) FROM rida.almacen_stock s WHERE s.id_almacen=a.id_almacen),0) AS n_unidades
+        FROM rida.almacen a WHERE a.estado='ACTIVO' AND a.id_municipio=:m
+        ORDER BY a.nombre
+    """, {"m": mun}) if mun else []
+    depto = _rows(db, """
+        SELECT a.id_almacen, a.codigo, a.nombre, a.nivel,
+               COALESCE((SELECT COUNT(DISTINCT s.id_articulo) FROM rida.almacen_stock s WHERE s.id_almacen=a.id_almacen AND s.cantidad_disponible > 0),0) AS n_articulos,
+               COALESCE((SELECT SUM(s.cantidad_disponible) FROM rida.almacen_stock s WHERE s.id_almacen=a.id_almacen),0) AS n_unidades
+        FROM rida.almacen a WHERE a.estado='ACTIVO' AND a.id_departamento=:d AND (a.id_municipio IS NULL OR a.id_municipio <> :m)
+        ORDER BY a.nombre
+    """, {"d": dep, "m": mun}) if dep else []
+    nac = _row(db, """
+        SELECT a.id_almacen, a.codigo, a.nombre, a.nivel,
+               COALESCE((SELECT COUNT(DISTINCT s.id_articulo) FROM rida.almacen_stock s WHERE s.id_almacen=a.id_almacen AND s.cantidad_disponible > 0),0) AS n_articulos,
+               COALESCE((SELECT SUM(s.cantidad_disponible) FROM rida.almacen_stock s WHERE s.id_almacen=a.id_almacen),0) AS n_unidades
+        FROM rida.almacen a WHERE a.estado='ACTIVO' AND a.nivel='nacional' LIMIT 1
+    """, {})
+    return {
+        "id_evento_rida": id_evento_rida,
+        "id_municipio": mun, "municipio": ev.get("municipio_nombre"),
+        "id_departamento": dep, "departamento": ev.get("departamento_nombre"),
+        "almacenes_propios": [dict(r) for r in propios],
+        "almacenes_departamento": [dict(r) for r in depto],
+        "almacen_nacional": dict(nac) if nac else None,
+    }
+
+
+def _aplicar_nivel_almacen(asignacion: dict, nivel: str | None) -> dict:
+    """Si el operador pide ver solo MUNICIPAL (o DEPARTAMENTAL), reasigna las
+    cifras 'hasta_nacional' y brechas. Filtra consolidado y por_articulo para
+    reflejar ese alcance."""
+    if not nivel:
+        return asignacion
+    niveles = {"MUNICIPAL": ["MUNICIPAL"],
+               "DEPARTAMENTAL": ["MUNICIPAL", "DEPARTAMENTAL"],
+               "NACIONAL": ["MUNICIPAL", "DEPARTAMENTAL", "NACIONAL"]}[nivel]
+    # filtrar consolidado
+    asignacion["consolidado"] = [c for c in asignacion.get("consolidado", [])
+                                   if c.get("nivel_origen") in niveles]
+    # recalcular totales con filtro
+    tot_req = 0.0; tot_asig = 0.0; tot_falt = 0.0
+    tot_am = 0.0; tot_ad = 0.0; tot_an = 0.0
+    for l in asignacion.get("detalle", []):
+        a_mun = float(l.get("asignado_municipal") or 0)
+        a_dep = float(l.get("asignado_departamental") or 0) if "DEPARTAMENTAL" in niveles else 0.0
+        a_nac = float(l.get("asignado_nacional") or 0) if "NACIONAL" in niveles else 0.0
+        asignado_local = a_mun + a_dep + a_nac
+        brecha_local = float(l.get("brecha") or 0)
+        faltante_local = max(brecha_local - asignado_local, 0.0)
+        tot_req += float(l.get("requerido") or 0)
+        tot_am += a_mun; tot_ad += a_dep; tot_an += a_nac
+        tot_asig += asignado_local; tot_falt += faltante_local
+        l["asignado_departamental_visible"] = a_dep
+        l["asignado_nacional_visible"] = a_nac
+        l["asignado_visible"] = asignado_local
+        l["faltante_visible"] = faltante_local
+    asignacion["totales"]["asignado_municipal"] = round(tot_am, 3)
+    asignacion["totales"]["asignado_departamental"] = round(tot_ad, 3)
+    asignacion["totales"]["asignado_nacional"] = round(tot_an, 3)
+    asignacion["totales"]["asignado"] = round(tot_asig, 3)
+    asignacion["totales"]["faltante"] = round(tot_falt, 3)
+    req = asignacion["totales"]["requerido"]
+    asignacion["totales"]["cobertura_pct"] = round((tot_asig / req * 100) if req > 0 else 100, 2)
+    asignacion["brecha_por_nivel"] = {
+        "alcance_consultado": nivel,
+        "asignable": round(tot_asig, 3),
+        "faltante": round(tot_falt, 3),
+        "cobertura_pct": asignacion["totales"]["cobertura_pct"],
+        "desglose": {
+            "MUNICIPAL": round(tot_am, 3),
+            "DEPARTAMENTAL": round(tot_ad, 3) if "DEPARTAMENTAL" in niveles else None,
+            "NACIONAL": round(tot_an, 3) if "NACIONAL" in niveles else None,
+        },
+    }
+    # refrescar por_localidad con el filtro
+    for loc in asignacion.get("por_localidad", []):
+        for a in loc.get("por_articulo", []):
+            ad = float(a.get("asignado_departamental") or 0) if "DEPARTAMENTAL" in niveles else 0.0
+            an = float(a.get("asignado_nacional") or 0) if "NACIONAL" in niveles else 0.0
+            a["asignado_departamental"] = round(ad, 3)
+            a["asignado_nacional"] = round(an, 3)
+            a["asignado"] = round(float(a.get("asignado_municipal") or 0) + ad + an, 3)
+            a["faltante"] = round(max(float(a.get("brecha") or 0) - a["asignado"], 0.0), 3)
+            if a["asignado_municipal"] >= a["brecha"]:
+                a["recomendacion"] = "OK_DESPACHO_MUNICIPAL"
+            elif "DEPARTAMENTAL" in niveles and a["asignado_municipal"] + a["asignado_departamental"] >= a["brecha"]:
+                a["recomendacion"] = "ESCALAR_A_DEPARTAMENTAL"
+            elif "NACIONAL" in niveles and a["asignado_municipal"] + a["asignado_departamental"] + a["asignado_nacional"] >= a["brecha"]:
+                a["recomendacion"] = "ESCALAR_A_NACIONAL"
+            else:
+                a["recomendacion"] = "SOLICITAR_A_OTRA_INSTANCIA"
+        t = loc["totales_localidad"]
+        t["asignado_departamental"] = round(sum(a["asignado_departamental"] for a in loc["por_articulo"]), 3)
+        t["asignado_nacional"] = round(sum(a["asignado_nacional"] for a in loc["por_articulo"]), 3)
+        t["asignado"] = round(sum(a["asignado"] for a in loc["por_articulo"]), 3)
+        t["faltante"] = round(sum(a["faltante"] for a in loc["por_articulo"]), 3)
+    return asignacion
+
+
+def reporte_que_se_necesita(db: Session, id_evento_rida: int, filtros: dict, user: dict | None = None) -> dict:
+    """Etapa 1: calculo desde kit x empadronamiento. No mira stock."""
+    _validar_scope_evento_rida(db, user, int(id_evento_rida))
+    r = motor_asignacion.calcular_necesidades_desde_kits(
+        db,
+        id_evento_rida=int(id_evento_rida),
+        id_municipio=filtros.get("municipio"),
+        id_departamento=filtros.get("departamento"),
+        id_edan_localidad=filtros.get("id_edan_localidad"),
+        id_categoria_ayuda=filtros.get("id_categoria_ayuda"),
+        resolucion_kit=filtros.get("resolucion_kit") or "AUTOMATICA",
+        id_kit_forzado=filtros.get("id_kit_forzado"),
+        prioridad_por_defecto=int(filtros.get("prioridad_por_defecto") or 2),
+        con_desglose_personas=bool(filtros.get("con_desglose_personas")),
+    )
+    r = _paginar_reporte(r, filtros)
+    r.pop("_lineas_planas", None)
+    # aplicar filtro de prioridad (opcional)
+    pr = filtros.get("prioridad")
+    if pr:
+        for loc in r.get("por_localidad", []):
+            loc["por_articulo"] = [a for a in loc["por_articulo"]
+                                    if not a.get("por_prioridad") or a["por_prioridad"].get(int(pr), 0) > 0]
+            loc["familias"] = [f for f in loc["familias"]
+                                 if any(int(x.get("prioridad") or 3) <= int(pr) for x in f["articulos"])]
+    return r
+
+
+def reporte_que_puedo_entregar(db: Session, id_evento_rida: int, filtros: dict, user: dict | None = None) -> dict:
+    """Etapa 2: calculo necesidades vs stock. Escala municipal->depto->nacional."""
+    _validar_scope_evento_rida(db, user, int(id_evento_rida))
+    # id_solicitud asociada (si existe)
+    sol = _row(db, """
+        SELECT id_solicitud, etapa FROM rida.solicitud
+        WHERE id_evento_rida=:id AND id_modalidad=1 ORDER BY id_solicitud DESC LIMIT 1
+    """, {"id": id_evento_rida}) or {}
+    # contexto territorial del municipio
+    municipio_info = _resumen_municipio_evento(db, int(id_evento_rida), filtros.get("municipio"))
+    a = motor_asignacion.ejecutar_asignacion(
+        db,
+        id_solicitud=int(sol.get("id_solicitud") or 0),
+        id_evento_rida=int(id_evento_rida),
+        filtros={
+            "id_municipio": filtros.get("municipio"),
+            "id_departamento": filtros.get("departamento"),
+            "id_edan_localidad": filtros.get("id_edan_localidad"),
+            "id_categoria_ayuda": filtros.get("id_categoria_ayuda"),
+            "prioridad_max": filtros.get("prioridad"),
+        },
+        con_desglose_personas=bool(filtros.get("con_desglose_personas")),
+    )
+    a = _aplicar_nivel_almacen(a, filtros.get("nivel_almacen"))
+    a = _paginar_reporte(a, filtros)
+    # enriquecer con municipio y plan vigente
+    a["municipio"] = municipio_info
+    a["id_solicitud"] = sol.get("id_solicitud")
+    a["etapa_solicitud"] = sol.get("etapa")
+    # plan vigente
+    pv = _row(db, """
+        SELECT id_plan, fecha_creacion, estado FROM rida.plan_asignacion
+        WHERE id_evento_rida=:id AND modo='confirmado' AND estado='vigente'
+        ORDER BY fecha_creacion DESC LIMIT 1
+    """, {"id": id_evento_rida})
+    a["plan_vigente"] = dict(pv) if pv else None
+    return a
+
+
+def reporte_localidades_paginadas(db: Session, id_evento_rida: int, *,
+                                   limit: int = 50, skip: int = 0, todos: bool = False,
+                                   municipio: int | None = None, prioridad: int | None = None,
+                                   con_resumen_articulos: bool = False,
+                                   user: dict | None = None) -> tuple[list, int]:
+    """Disgregacion paginable por localidad, basada en la etapa 1."""
+    _validar_scope_evento_rida(db, user, int(id_evento_rida))
+    r = motor_asignacion.calcular_necesidades_desde_kits(
+        db, id_evento_rida=int(id_evento_rida), id_municipio=municipio,
+        prioridad_por_defecto=2 if not prioridad else prioridad,
+    )
+    locs = r.get("por_localidad", [])
+    out = []
+    for l in locs:
+        item = {"id_edan_localidad": l["id_edan_localidad"],
+                "localidad": l["localidad"],
+                "totales_localidad": l["totales_localidad"],
+                "por_perfil_vulnerable": l["por_perfil_vulnerable"]}
+        if con_resumen_articulos:
+            item["por_articulo"] = l["por_articulo"][:20]
+        out.append(item)
+    total = len(out)
+    if todos:
+        return out, total
+    return out[skip: skip + limit], total

@@ -1296,12 +1296,20 @@ class AlmacenesService:
         self.db.execute(text(f"UPDATE rida.entrega SET {', '.join(set_parts)} WHERE id_entrega=:id_entrega"), params)
 
         if ent.get("id_solicitud"):
-            for det in detalles:
-                self.db.execute(text("""
-                    UPDATE rida.solicitud_articulo
-                    SET cantidad_atendida_acumulada = COALESCE(cantidad_atendida_acumulada, 0) + :cant
-                    WHERE id_solicitud = :id_solicitud AND id_articulo = :id_articulo
-                """), {"cant": float(det.get("cantidad") or 0), "id_solicitud": ent["id_solicitud"], "id_articulo": det["id_articulo"]})
+            # v2.85: ya no se mantiene rida.solicitud_articulo. El seguimiento
+            # de "atendido" queda en rida.entrega_beneficiario (que si existe)
+            # y en el plan_asignacion_detalle si el despacho viene de un plan.
+            self.db.execute(text("""
+                UPDATE rida.plan_asignacion_detalle pad
+                   SET estado_linea = 'DESPACHADA',
+                       id_entrega = :id_entrega
+                  FROM rida.plan_asignacion pa
+                 WHERE pa.id_plan = pad.id_plan
+                   AND pa.id_solicitud = :id_solicitud
+                   AND pad.id_articulo = ANY(:arts)
+                   AND pad.estado_linea IN ('ASIGNADA','PARCIAL','PENDIENTE')
+            """), {"id_entrega": id_entrega, "id_solicitud": ent["id_solicitud"],
+                   "arts": [int(d["id_articulo"]) for d in detalles if d.get("id_articulo")]})
 
         self.db.commit()
         return {

@@ -1,445 +1,583 @@
-# Motor de Asignación por Necesidades (v2.84.0)
+# Motor UNICO de Asignación por Necesidades (v2.85.0)
 
-> Guía operativa de las APIs nuevas: cómo se vinculan empadronamiento, necesidades,
-> kits, asignación multinivel, PECOSA/entrega y trazabilidad. Sustituye en el flujo
-> operativo al antiguo **motor de cálculo por kits** (`/motor-calculo*`,
-> `regla_calculo_kit`), que queda histórico/solo lectura.
+> Guía operativa. Un solo motor: **kit × empadronamiento → asignación contra stock**.
+> Sustituye en su totalidad a los motores previos:
+> - v2.57 `motor.py` (población × kit → `solicitud_articulo`): **BORRADO**.
+> - v2.61 `motor_necesidades.py` (reglas sueltas → `rida.necesidad`): **BORRADO**.
+> - Tablas `regla_calculo_kit`, `detalle_parametro_kit`, `regla_calculo_version`,
+>   `ejecucion_calculo(_detalle)`, `regla_necesidad`, `solicitud_articulo`: **DROP**.
 >
-> Base: **Ley Nº 602, Art. 5** (atención prioritaria a gestantes, NNA, adultos
-> mayores, personas con discapacidad/enfermedad) + **DS Nº 2342 Art. 19/32.h/61/63/67**
-> (asistencia basada en EDAN, priorización por vulnerabilidad, almacenes,
-> donación/transferencia trazable).
+> Base legal: **Ley Nº 602** Art. 5 (prioriza la vida + atención prioritaria a
+> vulnerables) + **DS Nº 2342** Art. 19/32.h/61/63/67 (EDAN, almacenes,
+> donaciones trazables, transferencia a damnificados verificados).
 
 ---
 
-## 0. Qué cambia (y por qué)
+## 0. Modelo en dos etapas (un solo motor)
 
-| Antes (v2.57–v2.61)                                     | Ahora (v2.84)                                              |
-|---------------------------------------------------------|------------------------------------------------------------|
-| Motor evaluaba **población × kit** (`regla_calculo_kit`) | Motor evalúa **necesidad registrada × prioridad × stock**   |
-| Salida: filas en `solicitud_articulo` (totales)         | Salida: `plan_asignacion` por familia + `solicitud_apoyo` por faltante |
-| No miraba almacén ni territorio                          | Asignación multinivel: **Municipal → Departamental → Nacional → Otra Instancia** |
-| No priorizaba                                            | Orden: `necesidad.prioridad ASC (1 alta primero)` → `score_vulnerabilidad DESC` |
-| No había reserva ni escalado                             | **Sin reserva** (stock solo baja al despachar). Faltante dispara `solicitud_apoyo` automática |
-| No había logística (peso/volumen/camión)                 | `plan-abastecimiento` devuelve estimación + pasos operativos + disgregación por localidad |
+```
+E1  ¿Qué se necesita?   KIT geográfico (cat_kit) × EMPADRONAMIENTO
+    (sin mirar stock)    ↓
+                        rida.necesidad (fuente='motor', id_kit, personas_base)
+                        (opcional: persistir o solo calcular en memoria)
 
-No se elimina nada del DB: `regla_calculo_kit`, `detalle_parametro_kit`,
-`solicitud_articulo`, `ejecucion_calculo*` quedan como **solo lectura** para
-auditar corridas históricas. El router nuevo **no** los toca.
+E2  ¿Qué puedo entregar ya?   rida.necesidad × ALMACEN_STOCK REAL
+    (sin reserva)              ↓
+                                rida.plan_asignacion + _detalle
+                                rida.solicitud_apoyo (por faltante)
+    ↓
+    PECOSA → despachar (baja stock via trigger) → acta (foto/GPS/firma)
+```
+
+El motor vive en **`api/ayuda_humanitaria/motor_asignacion.py`** (un solo
+módulo, dos funciones: `calcular_necesidades_desde_kits` y `ejecutar_asignacion`).
 
 ---
 
-## 1. Dónde encaja en el flujo VIDECI (7 niveles)
+## 1. Catálogo de kits geográficos (A3)
+
+Un kit es un **BOM por familia** y/o **por persona** que aplica según su
+**alcance territorial**:
+
+| `alcance`        | Columna obligatoria   | Uso típico |
+|------------------|-----------------------|------------|
+| `MUNICIPAL`      | `id_municipio`        | Lo registra la UGR (rol 6). Ej: "Kit inundación SCZ" |
+| `DEPARTAMENTAL`  | `id_departamento`     | Lo crea VIDECI (rol 1/2/3/9) para un departamento completo |
+| `ZONA`           | `id_zona`             | Altiplano ≠ Valles ≠ Chaco ≠ Amazonía; aplica a todos los municipios de la zona |
+| `NACIONAL`       | todos NULL            | Fallback universal |
+
+### Resolución del kit aplicable a una familia
 
 ```
-Paso 1-3  Recepción/Revisión/Validación EDAN (etapa ENVIADA)
-   ↓
-Paso 4  Evaluación Nacional  → nivel 'evaluacion'
-   ↓
-Paso 5  Determinación de ARTÍCULOS  → nivel 'determinacion'   ★ acá entra el motor ★
-        - Antes: `POST /expedientes/{id}/motor-calculo`  (obsoleto en uso operativo)
-        - Ahora: `POST /expedientes/{id}/asignacion/preview` y `/confirmar`
-   ↓
-Paso 6  Autorización  → nivel 'autorizacion'
-   ↓
-Paso 7  Almacén + Despacho  → niveles 'almacen' + 'despacho'
-        - Generar PECOSA desde el plan confirmado
-        - Despachar con FEFO (descontar stock real)
-   ↓
-Paso 8  Entrega/Acta  → nivel 'entrega'
-   ↓
-Paso 9  Cierre  → nivel 'cierre'
+1. MUNICIPIO exacto de la familia
+2. ZONA que contenga al municipio (via rida.cat_zona_municipio)
+3. DEPARTAMENTO
+4. NACIONAL
+5. Si no hay → alerta SIN_KIT_CONFIGURADO
 ```
 
-El motor **no** aprueba niveles; persiste el plan como insumo. La aprobación
-sigue por `motor_aprobacion` (workflow `AYUDA_HUMANITARIA`).
+Desempate dentro del mismo nivel: `prioridad_resolucion ASC, fecha_creacion DESC`.
 
----
+### Zonas geográficas (semilla)
 
-## 2. Modelo de datos mínimo que introduce
+| Codigo             | Nombre             | Altitud media |
+|--------------------|--------------------|---------------|
+| `ALTIPLANO`        | Altiplano          | 3.700 m       |
+| `VALLES`           | Valles             | 2.500 m       |
+| `CHACO`            | Chaco              | 300 m         |
+| `AMAZONIA`         | Amazonía           | 200 m         |
+| `LLANOS_ORIENTALES`| Llanos orientales  | 250 m         |
+| `SUBANDINO`        | Subandino / Yungas | 1.500 m       |
 
-```
-rida.necesidad (EXISTENTE, fuente única de la demanda)
-   ▲ id_familia (empadronamiento), id_articulo, cantidad, prioridad (1..3),
-   ▲ estado (bool pendiente/completada), fuente (manual|motor)
-   └─ + id_kit, personas_base, regla_calculo (v2.84: trazabilidad del cálculo)
+Los municipios se asocian por `POST /zonas-geograficas/{id}/municipios`
+(roles 1/2).
 
-rida.cat_kit + cat_kit_detalle             (BOM por persona, opcional)
-   └─ condicion: TODOS | GESTANTE | LACTANTE | NNA_0_5 | ADULTO_MAYOR |
-                 DISCAPACIDAD | SEXO_F/M | NNA_6_12
+### BOM del kit (`cat_kit_detalle`)
 
-rida.parametro_prioridad                   (pesos de vulnerabilidad, Ley 602 art.5.7)
+| Columna           | Semántica |
+|-------------------|-----------|
+| `id_articulo`     | Artículo del catálogo `rida.cat_articulo` |
+| `cantidad_base`   | Cantidad por unidad_base |
+| `unidad_base`     | `POR_FAMILIA` (1× familia) o `POR_PERSONA` (× personas_elegibles) |
+| `condicion`       | `TODOS`, `GESTANTE`, `LACTANTE`, `NNA_0_5`, `NNA_6_12`, `ADULTO_MAYOR`, `DISCAPACIDAD`, `SEXO_F`, `SEXO_M` |
+| `unidad`          (opcional) | Sobrescribe la unidad del artículo (default `cat_articulo.unidad_de_medida`) |
 
-rida.plan_asignacion (cabecera)
-   └─ id_plan UUID, id_solicitud, id_evento_rida, modo preview|confirmado,
-      estado vigente|reemplazado|anulado, totales, id_usuario, fecha_creacion
+**Ejemplo — "Kit inundación SCZ"**:
 
-rida.plan_asignacion_detalle (línea trazable por familia+necesidad+artículo)
-   └─ id_necesidad, id_familia, id_edan_localidad, localidad, prioridad,
-      score_vulnerabilidad, personas_base, requerido, atendido_previo, brecha,
-      asignado, faltante, id_almacen, nivel_origen, estado_linea, id_entrega,
-      id_entrega_detalle, motivo_faltante
-
-rida.solicitud_apoyo + _detalle            (escalamiento por faltante)
-   └─ nivel_origen, nivel_destino, cantidad_faltante, familias_afectadas,
-      localidad_resumen, estado PENDIENTE→ENVIADA→ATENDIDA|RECHAZADA|CANCELADA
-```
-
-**NO** hay reserva de stock: `almacen_stock` solo baja con el movimiento
-`SALIDA` de la PECOSA despachada (trigger `fn_almacen_stock_update`).
-
----
-
-## 3. Flujo operativo recomendado (end-to-end)
-
-```
-0  Evento RIDA declarado + formulario EDAN + solicitud AYUDA_HUMANITARIA en
-   etapa ENVIADA (con checklist instancia 1 completo).
-1  EMPADRONAMIENTO  → familia/integrante (gestante, lactante, edad, etc.)
-                     [APIs: /api/v2/rida/empadronamiento/*]
-2  NECESIDADES por familia:  prioridad (1 alta / 2 media / 3 baja), artículo,
-                     cantidad, estado=false (pendiente)
-                     [APIs: /api/v2/rida/necesidades/familias/{id}/necesidades]
-                     (opcional: usar motor_necesidades para pre-cargar
-                      cantidad = ceil(base*dias*integrantes_elegibles))
-3  (opcional) registrar KIT BOM por persona:
-                     [POST /api/v2/ayuda-humanitaria/kits]
-4  PREVIEW asignación (no escribe, no reserva):
-                     [POST /api/v2/ayuda-humanitaria/expedientes/{id}/asignacion/preview]
-   → revisa totales, por_localidad, solicitudes_apoyo y ajusta si hace falta
-   → si el municipio no tiene stock: el plan ya marca FALTANTE y propone el
-     nivel destino al que escalar
-5  CONFIRMAR asignación (persiste plan_vigente, NO reserva):
-                     [POST /api/v2/ayuda-humanitaria/expedientes/{id}/asignacion/confirmar]
-   → reemplaza planes previos (estado='reemplazado') y genera `solicitud_apoyo`
-     por faltante consolidado por artículo/destino
-6  PLAN DE ABASTECIMIENTO (logística):
-                     [POST /api/v2/ayuda-humanitaria/expedientes/{id}/plan-abastecimiento]
-   → mismo cálculo + estimación_logistica (kg, m3, camiones) + pasos operativos
-7  Generar PECOSA desde el plan (reusa AlmacenesService):
-                     [POST /api/v2/ayuda-humanitaria/expedientes/{id}/ordenes-despacho]
-   o manual consolidando `GET /asignacion/planes/{id_plan}/consolidado`
-8  DESPACHAR (baja stock real) y ACTA:
-                     [POST /api/v2/ayuda-humanitaria/ordenes/{id_entrega}/despachar]
-                     [POST /api/v2/ayuda-humanitaria/ordenes/{id_entrega}/acta]
-9  FALTANTES → seguimiento de solicitud_apoyo y re-ejecución del preview
-   cuando ingrese donación/transferencia (NEA).
-```
-
-> La **necesidad manda**: si no está registrada en `rida.necesidad` (manual o
-> motor), la familia no entra al plan. Esto cumple DS 2342 Art. 61 ("debe
-> responder a las necesidades y prioridades de la población") y Art. 67.d
-> (evidencia de necesidad).
-
----
-
-## 4. Las APIs nuevas (tag Swagger: `RIDA > Asignación por Necesidades (v2.84)`)
-
-### 4.1 Catálogos
-
-#### `GET /api/v2/ayuda-humanitaria/kits` — Listar kits
-**Listado dinámico** (paginado por defecto; `todos=true` para catálogo completo).
-
-| Parámetro | Tipo | Default | Descripción |
-|---|---|---|---|
-| `limit` | int (1..500) | 100 | Cantidad (más recientes primero por `fecha_creacion DESC`) |
-| `skip` | int ≥0 | 0 | Offset |
-| `todos` | bool | false | Sin paginar |
-| `id_categoria_ayuda` | int | – | Filtra por categoría |
-| `objetivo` | `POR_PERSONA` \| `POR_FAMILIA` | – | Tipo de kit |
-| `q` | string | – | Búsqueda en `codigo` o `nombre` (ILIKE) |
-| `activo` | bool | – | Solo activos/inactivos |
-
-Respuesta `{success, message, data:[{...kit, categoria, detalles:[...]}], total}`.
-
-#### `POST /api/v2/ayuda-humanitaria/kits` — Crear kit (roles 1/2)
 ```json
 {
-  "codigo": "KIT-ALIM-BOL-01",
-  "nombre": "Kit Alimentario Familiar (Bolívar)",
-  "objetivo": "POR_PERSONA",
-  "base_normativa": "Ley 602 art.5.7; DS 2342 art.61",
+  "codigo": "KIT-SCZ-01", "nombre": "Kit inundación Santa Cruz",
+  "alcance": "MUNICIPAL", "id_municipio": 70101,
+  "objetivo": "POR_FAMILIA",
+  "base_normativa": "Ley 602 art.5; DS 2342 art.61",
   "detalles": [
-    {"id_articulo": 15, "cantidad_por_persona": 0.4, "condicion": "TODOS"},
-    {"id_articulo": 13, "cantidad_por_persona": 0.2, "condicion": "NNA_0_5"}
+    {"id_articulo": 15, "cantidad_base": 2.0, "unidad_base": "POR_PERSONA", "condicion": "TODOS"},
+    {"id_articulo": 13, "cantidad_base": 1.0, "unidad_base": "POR_PERSONA", "condicion": "TODOS"},
+    {"id_articulo": 23, "cantidad_base": 1.0, "unidad_base": "POR_FAMILIA", "condicion": "TODOS"},
+    {"id_articulo": 26, "cantidad_base": 2.0, "unidad_base": "POR_PERSONA", "condicion": "TODOS"},
+    {"id_articulo": 30, "cantidad_base": 1.0, "unidad_base": "POR_PERSONA", "condicion": "GESTANTE"},
+    {"id_articulo": 31, "cantidad_base": 1.0, "unidad_base": "POR_PERSONA", "condicion": "NNA_0_5"}
   ]
 }
 ```
-Un mismo `id_articulo` puede aparecer más de una vez con distinta `condicion`
-(UNIQUE `id_kit + id_articulo + condicion`).
 
-#### `GET/PUT /api/v2/ayuda-humanitaria/kits/{id_kit}`
-Detalle y actualización (PUT **reemplaza** la lista `detalles` completa).
+---
 
-#### `POST /api/v2/ayuda-humanitaria/kits/{id_kit}/calcular-familia/{id_familia}`
-**No persiste.** Devuelve cuántos integrantes cumplen cada condición (desde
-empadronamiento) y la cantidad sugerida por artículo.
+## 2. Motor Etapa 1 — Calcular necesidades desde kit × empadronamiento
+
+**Endpoint**: `POST /api/v2/ayuda-humanitaria/kits/calcular-necesidades`
+
+Solo lectura si `dry_run=true` (default). Si `persistir_en_necesidad=true`
+escribe en `rida.necesidad`.
+
+Body completo:
 
 ```json
 {
-  "id_familia": 29, "kit": "Kit Alimentario Familiar", "objetivo": "POR_PERSONA",
-  "personas_base_familia": 6,
-  "detalle": [
-    {"articulo": "Arroz", "condicion": "TODOS",     "cantidad_por_persona": 0.4, "personas_elegibles": 6, "cantidad_sugerida": 2.4},
-    {"articulo": "Fideo", "condicion": "NNA_0_5",   "cantidad_por_persona": 0.2, "personas_elegibles": 2, "cantidad_sugerida": 0.4}
-  ]
+  "id_evento_rida": 15,           // o "id_solicitud": 2
+  "id_municipio": null,
+  "id_departamento": null,
+  "id_edan_localidad": null,
+  "id_categoria_ayuda": null,
+  "id_kit_forzado": null,         // si EXPLICITO, fuerza este kit
+  "resolucion_kit": "AUTOMATICA", // AUTOMATICA | EXPLICITO
+  "prioridad_por_defecto": 2,     // 1|2|3
+  "con_desglose_personas": false,
+  "incluir_familias": true,
+  "limit_familias": 20, "limit_articulos": 50, "todos": false,
+  "persistir_en_necesidad": false,
+  "forzar_manual": false
 }
 ```
-Se usa al **registrar la necesidad** (`POST /rida/necesidades/familias/{id}/necesidades`)
-para fijar `cantidad` con criterio trazable.
 
-### 4.2 Parámetros de vulnerabilidad (catálogo Ley 602 art.5.7)
+**Fórmula por línea del BOM**:
+```
+if unidad_base == 'POR_FAMILIA':
+    cantidad = ceil(cantidad_base)                # siempre 1× familia
+elif unidad_base == 'POR_PERSONA':
+    n_elegibles = COUNT(integrante WHERE condicion)   # empadronamiento
+    cantidad = ceil(cantidad_base × n_elegibles)
+```
 
-#### `GET /api/v2/ayuda-humanitaria/parametros-prioridad?solo_activos=`
-**Catálogo → devuelve COMPLETO**, sin paginar (regla del skill `api-get-listados`).
-Semilla v2.84: `GESTANTE=30, NNA_0_5=25, DISCAPACIDAD=25, ADULTO_MAYOR=20,
-LACTANTE=15, ENFERMEDAD_CRONICA=15, NNA_6_17=10, JEFE_HOGAR_FEM=10`.
+**Respuesta** (dry_run):
 
-#### `POST/PUT/DELETE /api/v2/ayuda-humanitaria/parametros-prioridad[/{id}]`
-Roles 1/2. `POST` es **upsert por `clave`**. `DELETE` es lógico (`activo=FALSE`).
-El score se recalcula en la **próxima** corrida del motor.
+```json
+{
+  "rida": {
+    "id_evento_rida": 15, "codigo": "070101/2026/003-R",
+    "municipio": "Santa Cruz de la Sierra",
+    "departamento": "Santa Cruz",
+    "tipo_evento": "Inundación"
+  },
+  "parametros": {
+    "resolucion_kit": "AUTOMATICA", "prioridad_por_defecto": 2,
+    "fuente_orden": "familia -> kit aplicable (MUNICIPAL→ZONA→DEPARTAMENTAL→NACIONAL)",
+    "unidad_base": "POR_FAMILIA=1x, POR_PERSONA=cantidad_base × personas_elegibles",
+    "redondeo": "ceil"
+  },
+  "totales": {
+    "familias": 8, "personas": 27, "requerido": 62.0,
+    "perfiles_vulnerables_familias": {
+      "GESTANTE": 2, "LACTANTE": 5, "NNA_0_5": 5, "NNA_6_17": 5,
+      "ADULTO_MAYOR": 2, "DISCAPACIDAD": 4, "ENFERMEDAD_CRONICA": 3,
+      "JEFE_HOGAR_FEM": 3
+    },
+    "perfiles_vulnerables_personas": {...},
+    "peso_kg": 0, "volumen_m3": 0
+  },
+  "por_localidad": [
+    {
+      "id_edan_localidad": 325643,
+      "localidad": "Comunidad San Miguel",
+      "totales_localidad": {"familias": 2, "personas": 11, "requerido": 19.0,
+                            "vulnerabilidades": ["GESTANTE","NNA_0_5","DISCAPACIDAD","JEFE_HOGAR_FEM"]},
+      "por_articulo": [
+        {"id_articulo": 15, "articulo": "Arroz", "requerido": 13.0,
+         "familias": 2, "vulnerables_afectados": 2, "peso_kg": 0, "volumen_m3": 0,
+         "por_prioridad": {"1": 0, "2": 13, "3": 0}}
+      ],
+      "por_perfil_vulnerable": [
+        {"perfil":"GESTANTE","familias":1,"personas":1,"resaltar":true},
+        {"perfil":"LACTANTE","familias":1,"personas":1,"resaltar":true},
+        {"perfil":"NNA_0_5","familias":1,"personas":2,"resaltar":true},
+        {"perfil":"NNA_6_17","familias":0,"personas":0,"resaltar":false},
+        {"perfil":"ADULTO_MAYOR",...}, {"perfil":"DISCAPACIDAD",...},
+        {"perfil":"ENFERMEDAD_CRONICA",...}, {"perfil":"JEFE_HOGAR_FEM",...}
+      ],
+      "por_prioridad": [
+        {"prioridad":1, "familias":1, "personas":6, "requerido":10.0},
+        {"prioridad":2, "familias":1, "personas":5, "requerido":9.0},
+        {"prioridad":3, "familias":0, "personas":0, "requerido":0}
+      ],
+      "familias": [
+        {"id_familia":29, "personas_base":6,
+         "vulnerabilidades":["GESTANTE","NNA_0_5","JEFE_HOGAR_FEM"],
+         "score_vulnerabilidad":140, "resaltar":true,
+         "total_requerido":29.0,
+         "articulos":[{"id_articulo":15,"articulo":"Arroz","cantidad":12,"prioridad":2,"resaltar":true}]}
+      ]
+    }
+  ],
+  "alertas": [],
+  "persistidas": null
+}
+```
 
-### 4.3 Motor de asignación (reemplaza a `motor-calculo`)
+Si `persistir_en_necesidad=true`, `persistidas=N` filas escritas (o actualizadas) en
+`rida.necesidad` con `fuente='motor'`, `id_kit=<>`, `personas_base=<>`,
+`regla_calculo='KIT:<codigo>:v<version>'`. Regla de reemplazo:
 
-#### `POST /api/v2/ayuda-humanitaria/expedientes/{id_solicitud}/asignacion/preview`
-Cuerpo (todo opcional):
+- **Conserva** `fuente='manual'` (no se toca sin `forzar_manual=true`).
+- **Reemplaza** `fuente='motor'` del mismo `(id_familia, id_articulo, id_kit)`.
+- Si un kit dejó de cubrir un artículo para una familia, esa fila `motor` no se
+  toca (se queda como histórico hasta que el operador la borre manualmente).
+
+---
+
+## 3. Motor Etapa 2 — Asignación contra stock (sin reserva)
+
+**Endpoints**:
+- `POST /expedientes/{id_solicitud}/asignacion/preview` (no escribe)
+- `POST /expedientes/{id_solicitud}/asignacion/confirmar` (escribe `plan_asignacion`)
+
+Body (`AsignacionRequest`):
 ```json
 {
   "solo_pendientes": true,
-  "id_municipio": null,
-  "id_edan_localidad": null,
-  "prioridad_max": 3,
+  "id_municipio": null, "id_departamento": null, "id_edan_localidad": null,
   "id_categoria_ayuda": null,
-  "persistir": false
-}
-```
-**No escribe** nada. Devuelve:
-```json
-{
-  "id_solicitud": 2, "id_evento_rida": 15, "modo": "preview",
-  "evento": {...},
-  "parametros": { "prioridad": "...", "vulnerabilidad": "...",
-                  "stock": "disponible_real_sin_reserva", "escalamiento": "MUNICIPAL→DEPARTAMENTAL→NACIONAL→OTRA_INSTANCIA" },
-  "totales": { "lineas":21, "familias":7, "requerido":67.0, "asignado":38.0,
-               "faltante":22.0, "cobertura_pct":56.72,
-               "peso_total_kg":..., "volumen_total_m3":... },
-  "consolidado": [{id_articulo,articulo,unidad,id_almacen,almacen,nivel_origen,requerido,asignado,faltante,familias,localidades,peso_kg,volumen_m3,estado_linea}, ...],
-  "por_localidad": [{localidad,familias,personas_base,requerido,asignado,faltante,peso_kg,volumen_m3,prioridad_maxima}, ...],
-  "solicitudes_apoyo": [{nivel_origen,nivel_destino,id_articulo,articulo,cantidad_faltante,prioridad_maxima,localidades,familias_afectadas}, ...],
-  "detalle": [{id_necesidad,id_familia,localidad,prioridad_necesidad,score_vulnerabilidad,personas_base,requerido,atendido_previo,brecha,asignado,faltante,id_almacen,nivel_origen,estado_linea,motivo_faltante}, ...]
+  "prioridad_max": 3,
+  "nivel_almacen": null,     // MUNICIPAL | DEPARTAMENTAL | NACIONAL
+  "con_desglose_personas": false,
+  "incluir_familias": true,
+  "limit_familias": 20, "limit_articulos": 50, "todos": false
 }
 ```
 
-Orden del `detalle` (lo pediste explícito): **prioridad ASC (1→3) → score
-vulnerabilidad DESC → localidad → id_familia → id_necesidad**.
+**Reglas**:
+1. Fuente = `rida.necesidad` vigente (manual + motor) con `estado=false`.
+2. Orden: `prioridad ASC (1→3)` → `score_vulnerabilidad DESC` (desempate) →
+   `fecha_creacion ASC` → `id_familia ASC`.
+3. Atendido previo se resta (desde `entrega_beneficiario` de entregas DESPACHADA
+   / ENTREGADA / CERRADA del mismo evento).
+4. **Sin reserva**. `disponible = almacen_stock.cantidad_disponible` al momento
+   (pool mutable por artículo, se agota en la misma corrida).
+5. Escalamiento: **MUNICIPAL → DEPARTAMENTAL → NACIONAL**. Los almacenes
+   municipales = `rida.almacen` del municipio del evento. Departamentales =
+   mismo `id_departamento` distinto municipio. Nacionales = otros.
+6. Faltante: línea con `estado_linea='PARCIAL'` o `'FALTANTE'` +
+   `motivo_faltante`. Al confirmar se consolida en `solicitud_apoyo`.
+7. El plan se guarda en `rida.plan_asignacion` (modo=`confirmado`, estado=`vigente`)
+   y `rida.plan_asignacion_detalle`. Un nuevo `confirmar` **reemplaza** (estado
+   anterior→`reemplazado`). **No** altera `almacen_stock`.
 
-#### `POST /api/v2/ayuda-humanitaria/expedientes/{id_solicitud}/asignacion/confirmar`
-Igual preview + **persiste** `plan_asignacion` (modo `confirmado`) y
-`plan_asignacion_detalle`. Los planes previos pasan a `estado='reemplazado'`.
-Genera `solicitud_apoyo` (estado `PENDIENTE`) por cada faltante consolidado.
+**Respuesta**: formato §2 con las claves adicionales `brecha_por_nivel`,
+`consolidado` (para PECOSA), `solicitudes_apoyo`, `estimacion_logistica`,
+`pasos_operativos`, y `asignado_municipal`/`asignado_departamental`/`asignado_nacional`
+en cada línea.
 
-### 4.4 Planes (listado + trazabilidad)
+---
 
-#### `GET /api/v2/ayuda-humanitaria/expedientes/{id_solicitud}/asignacion/planes`
-Listado dinámico (más recientes primero): `limit/skip/todos/modo/estado/fecha_desde/fecha_hasta`.
+## 4. Los dos REPORTES que pediste
 
-#### `GET /api/v2/ayuda-humanitaria/asignacion/planes/{id_plan}`
-Cabecera + `detalle` (líneas ordenadas por prioridad/score) + `solicitudes_apoyo`.
+### 4.1 `GET /reportes/que-se-necesita/{id_evento_rida}` (Etapa 1, sin stock)
 
-#### `DELETE /api/v2/ayuda-humanitaria/asignacion/planes/{id_plan}`
-Anula el plan (`estado='anulado'`) y cancela apoyos PENDIENTE asociados.
+Solo lectura. Filtros:
 
-#### `GET /api/v2/ayuda-humanitaria/asignacion/planes/{id_plan}/consolidado`
-Por `artículo + almacén + nivel`. Es la lista de picking para PECOSA. Incluye
-`peso_total_kg`, `volumen_total_m3`, `familias`, `localidades`, `prioridad_maxima`.
+```
+?municipio=             (override; default el municipio del evento)
+&id_edan_localidad=     (una localidad específica)
+&id_categoria_ayuda=
+&prioridad=1|2|3
+&con_desglose_personas=false
+&incluir_familias=true
+&limit_familias=20 &limit_articulos=50 &todos=false
+```
 
-#### `GET /api/v2/ayuda-humanitaria/asignacion/planes/{id_plan}/localidades`
-Disgregación por localidad (para **entregas por localidad**). Orden:
-prioridad_maxima ASC → faltante DESC → localidad.
+Devuelve la misma forma que §2 (sin `consolidado` ni `solicitudes_apoyo`
+porque **no mira stock**).
 
-#### `GET /api/v2/ayuda-humanitaria/asignacion/planes/{id_plan}/faltantes`
-Solo las líneas con `faltante > 0` (ordenadas por prioridad y score).
+### 4.2 `GET /reportes/que-puedo-entregar/{id_evento_rida}` (Etapa 2, con stock y municipio)
 
-### 4.5 Escalamiento multinivel
+Solo lectura. **Énfasis en el municipio** y su escalado. Filtros:
 
-#### `GET /api/v2/ayuda-humanitaria/asignacion/solicitudes-apoyo`
-Listado dinámico. Filtros:
-`limit/skip/todos, id_plan, id_evento_rida, id_solicitud, estado,
-nivel_origen, nivel_destino, fecha_desde, fecha_hasta`.
+```
+?municipio=             (override)
+&departamento=
+&id_edan_localidad=
+&id_categoria_ayuda=
+&prioridad=1|2|3
+&nivel_almacen=MUNICIPAL|DEPARTAMENTAL|NACIONAL    ★ (cambia alcance del stock)
+&con_desglose_personas=false
+&incluir_familias=true
+&limit_familias=20 &limit_articulos=50 &todos=false
+```
 
-#### `PUT /api/v2/ayuda-humanitaria/asignacion/solicitudes-apoyo/{id}`
-Cambiar estado: `PENDIENTE → ENVIADA → ATENDIDA | RECHAZADA | CANCELADA`.
+Devuelve **RIDA → municipio (bloque dedicado con sus almacenes) → localidad →
+{artículo, perfil vulnerable, prioridad} → familias**:
 
-### 4.6 Plan de abastecimiento RIDA (logística + guía operativa)
-
-#### `POST /api/v2/ayuda-humanitaria/expedientes/{id_solicitud}/plan-abastecimiento`
-Devuelve todo lo del preview **más**:
 ```json
 {
-  "estimacion_logistica": {
-    "peso_total_kg": ..., "volumen_total_m3": ...,
-    "camiones_estimados_por_peso_3_5t": ..., "camiones_estimados_por_volumen_20m3": ...,
-    "camiones_estimados_recomendados": ..., "familias_total": ...,
-    "nota": "Estimación referencial. Ajustar con capacidad real de vehículo y ruta."
+  "rida": {...},
+  "municipio": {
+    "municipio": "Santa Cruz de la Sierra",
+    "id_municipio": 70101,
+    "departamento": "Santa Cruz", "id_departamento": 7,
+    "almacenes_propios": [{"id_almacen":7, "nombre":"Almacen UGR", "n_articulos":3, "n_unidades":35}],
+    "almacenes_departamento": [{"id_almacen":4, "nombre":"Almacén departamental Santa Cruz", ...}],
+    "almacen_nacional": {"id_almacen":1, "nombre":"Almacén Central VIDECI", ...}
   },
-  "pasos_operativos": [
-    {"orden":1,"paso":"Validar empadronamiento y necesidades por familia (fuente)"},
-    {"orden":2,"paso":"Ejecutar asignación por prioridad (alta→baja) y vulnerabilidad"},
-    {"orden":3,"paso":"Verificar stock por almacén (municipal→departamental→nacional)"},
-    {"orden":4,"paso":"Generar PECOSA por almacén desde consolidado asignado"},
-    {"orden":5,"paso":"Despachar (FEFO, registro SALIDA, evidencia) por localidad"},
-    {"orden":6,"paso":"Registrar acta/firma/foto/GPS por familia"},
-    {"orden":7,"paso":"Emitir solicitud de apoyo por faltantes a nivel superior"}
-  ]
+  "totales": {
+    "requerido":112.0, "asignado":44.0,
+    "asignado_municipal":35.0, "asignado_departamental":9.0, "asignado_nacional":0.0,
+    "faltante":68.0,
+    "cobertura_pct":39.29, "cobertura_pct_municipal":31.25,
+    "perfiles_vulnerables_familias":{...}
+  },
+  "por_localidad": [
+    {
+      "id_edan_localidad": 325643, "localidad": "Comunidad San Miguel",
+      "totales_localidad": {"requerido":29.0, "asignado":23.0,
+                            "asignado_municipal":15.0, "asignado_departamental":8.0,
+                            "asignado_nacional":0.0, "faltante":6.0,
+                            "vulnerables_afectados":2, "resaltar":true,
+                            "prioridad_maxima":1},
+      "por_articulo": [
+        {"id_articulo":15,"articulo":"Arroz",
+         "requerido":13.0,"brecha":13.0,
+         "asignado_municipal":8.0,"asignado_departamental":0.0,"asignado_nacional":0.0,
+         "disponible_municipal":15.0,"disponible_departamental":0.0,"disponible_nacional":0.0,
+         "faltante":5.0,
+         "recomendacion":"ESCALAR_A_DEPARTAMENTAL",
+         "posible_reorden":false,
+         "peso_kg":0.0, "volumen_m3":0.0,
+         "familias_afectadas":2, "familias_vulnerables_afectadas":2, "resaltar":true}
+      ],
+      "por_perfil_vulnerable": [ /* siempre los 8, resaltar true/false */ ],
+      "por_prioridad": [ /* siempre 1,2,3 */ ],
+      "familias": [ /* paginado */ ]
+    }
+  ],
+  "consolidado": [ /* para PECOSA */ ],
+  "solicitudes_apoyo": [ /* generadas por el confirm */ ],
+  "brecha_por_nivel": {
+    "solo_municipal": {"asignable":35.0, "faltante":77.0, "cobertura_pct":31.25},
+    "municipal_mas_depto": {"asignable":44.0, "faltante":68.0, "cobertura_pct":39.29},
+    "hasta_nacional": {"asignable":44.0, "faltante":68.0, "cobertura_pct":39.29},
+    "con_otras_instancias": {"asignable":44.0, "faltante":68.0, "cobertura_pct":39.29,
+                              "nota":"Requiere donacion/transferencia externa; no suma stock propio."}
+  },
+  "plan_vigente": {"id_plan":"...", "fecha_creacion":"...", "estado":"vigente"} // o null
 }
 ```
 
----
+**Con `?nivel_almacen=MUNICIPAL`**: el reporte ignora el stock departamental/nacional
+→ las cifras reflejan **solo la capacidad propia del municipio**.
+**Con `?nivel_almacen=DEPARTAMENTAL`**: suma municipal + departamental.
+**Con `?nivel_almacen=NACIONAL`** o sin parámetro: todos los niveles disponibles.
 
-## 5. Reglas que aplica el motor
+### 4.3 `GET /reportes/rida/{id_evento_rida}/localidades` (drill-down paginado)
 
-1. **Fuente = necesidad registrada.** Sin fila en `rida.necesidad` (estado=false)
-   no hay línea. Nunca se inventa demanda desde población.
-2. **Prioridad 1 alta primero** (Ley 602 art.5.1). Dentro del mismo nivel
-   (1↔1) desempata `score_vulnerabilidad DESC`. La vulnerabilidad **refuerza**,
-   no reemplaza la prioridad.
-3. **Vulnerabilidad (Ley 602 art.5.7)**: gestante (30), NNA 0–5 (25),
-   discapacidad (25), adulto mayor (20), lactante (15), enfermedad crónica (15),
-   NNA 6–17 (10), jefatura femenina (10). Pesos configurables en
-   `parametro_prioridad` (roles 1/2).
-4. **Sin reserva.** `almacen_stock` refleja solo movimientos. El `plan_asignacion`
-   no bloquea; si dos solicitudes se confirman en paralelo la asignación puede
-   divergir del stock al despachar → se replanifica.
-5. **Escalamiento** (Ley 602 art.5.4 subsidiariedad):
-   `MUNICIPAL → DEPARTAMENTAL → NACIONAL → OTRA_INSTANCIA`. El nivel destino se
-   registra en `solicitud_apoyo` automáticamente por cada faltante consolidado.
-6. **Donaciones** (DS 2342 art.61): ingresa como `NEA` con `DONACION` (origen,
-   cantidad, valor, características, vigencia — ya validado por `AlmacenesService`)
-   y se **re-ejecuta** el motor para la brecha restante.
-7. **Atendido previo**: si `entrega_beneficiario` ya despachó parte para la
-   misma familia+artículo en el evento, esa cantidad se resta del `requerido`
-   (`brecha = requerido − atendido_previo`).
-8. **Completar necesidad**: al cerrar el acta, si `brecha==0` debe marcarse
-   `necesidad.estado=true` (operación manual o endpoint del servicio de
-   necesidades ya existente).
-9. **Trazabilidad DS 2342 art.67**: cada línea del plan queda ligada a
-   `id_necesidad, id_familia, id_articulo, id_almacen, lote (en PECOSA),
-   id_entrega, id_entrega_detalle`. Cumple control social y fiscalización.
+Listado dinámico paginado (skill `api-get-listados`) para el mapa o tabla de
+localidades. Filtros: `limit`, `skip`, `todos`, `municipio`, `prioridad`,
+`con_resumen_articulos`. `total` sin paginar.
 
 ---
 
-## 6. Ejemplo end-to-end (curl)
+## 5. Parámetros de vulnerabilidad (Ley 602 art.5.7)
 
-```bash
-TOKEN=...   # usuario rol 1 o 2 (config) / 3, 9, 14 (operación con scope)
-BASE=http://localhost:8000/api/v2
-SOL=2
+`GET /parametros-prioridad` (catálogo completo, sin paginar):
 
-# 1) Verificar necesidades pendientes del expediente
-curl -H "Authorization: Bearer $TOKEN" \
-  "$BASE/ayuda-humanitaria/expedientes/$SOL" | jq '.data.tiene_motor, .data.badge'
+| `clave`              | Semilla `peso` | Significa |
+|----------------------|----------------|-----------|
+| `GESTANTE`           | 30 | Integrante gestante |
+| `NNA_0_5`            | 25 | Niño < 6 años |
+| `DISCAPACIDAD`       | 25 | Discapacidad registrada |
+| `ADULTO_MAYOR`       | 20 | ≥ 60 años |
+| `LACTANTE`           | 15 | Mujer/lactante (0-36 meses) |
+| `ENFERMEDAD_CRONICA` | 15 | id_enfermedad NOT NULL |
+| `NNA_6_17`           | 10 | 6-17 años |
+| `JEFE_HOGAR_FEM`     | 10 | Mujer jefa de familia |
 
-# 2) Preview de asignación (no toca BD)
-curl -X POST -H "Authorization: Bearer $TOKEN" \
-  "$BASE/ayuda-humanitaria/expedientes/$SOL/asignacion/preview" \
-  -d '{"solo_pendientes": true}' | jq '{totales, por_localidad, solicitudes_apoyo}'
+Roles 1/2 pueden subir el peso o añadir claves. El motor lee los pesos
+**en cada corrida** (cache por familia), así los cambios surten efecto sin
+reiniciar.
 
-# 3) Confirmar el plan (persiste, reemplaza planes previos, genera solicitud_apoyo)
-PLAN=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" \
-  "$BASE/ayuda-humanitaria/expedientes/$SOL/asignacion/confirmar" \
-  -d '{"solo_pendientes": true}' | jq -r '.data.id_plan')
+**El score no altera la prioridad.** `rida.necesidad.prioridad` es lo que
+ordena (1→3). El score solo **desempata** dentro del mismo nivel y
+**resalta** en `por_perfil_vulnerable` (para UI y PECOSA).
 
-# 4) Consolidado para picking + por localidad
-curl -H "Authorization: Bearer $TOKEN" \
-  "$BASE/ayuda-humanitaria/asignacion/planes/$PLAN/consolidado" | jq
+---
 
-curl -H "Authorization: Bearer $TOKEN" \
-  "$BASE/ayuda-humanitaria/asignacion/planes/$PLAN/localidades" | jq
+## 6. Flujo operativo completo (Ley 602)
 
-# 5) Falta stock en municipio: ver qué se escaló
-curl -H "Authorization: Bearer $TOKEN" \
-  "$BASE/ayuda-humanitaria/asignacion/solicitudes-apoyo?estado=PENDIENTE&id_plan=$PLAN" | jq
-
-# 6) Logística
-curl -X POST -H "Authorization: Bearer $TOKEN" \
-  "$BASE/ayuda-humanitaria/expedientes/$SOL/plan-abastecimiento" \
-  -d '{}' | jq '.data.estimacion_logistica'
-
-# 7) Generar PECOSA (usa flujo existente de almacenes, con FEFO)
-#    desde el consolidado (una PECOSA por almacén)
-curl -X POST -H "Authorization: Bearer $TOKEN" \
-  "$BASE/ayuda-humanitaria/expedientes/$SOL/ordenes-despacho" \
-  -d '{"id_almacen":7,"serie":[{"id_articulo":13,"cantidad":20.0},
-                                {"id_articulo":15,"cantidad":15.0}]}'
-
-# 8) Despachar (baja stock real) y cerrar acta
-curl -X POST -H "Authorization: Bearer $TOKEN" \
-  "$BASE/ayuda-humanitaria/ordenes/<ID_ENTREGA>/despachar" -d '{}'
-curl -X POST -H "Authorization: Bearer $TOKEN" \
-  "$BASE/ayuda-humanitaria/ordenes/<ID_ENTREGA>/acta" -d '{...}'
-
-# 9) Cuando ingrese donación (NEA) al nivel superior, re-ejecutar
-curl -X POST -H "Authorization: Bearer $TOKEN" \
-  "$BASE/ayuda-humanitaria/expedientes/$SOL/asignacion/preview" \
-  -d '{"solo_pendientes": true}' | jq '.data.totales'
+```
+1. Declaratoria + evento_rida + formulario_rida
+2. Empadronamiento (familias e integrantes con condiciones)
+3. Configurar kits geográficos
+   - Rol 6 UGR Municipal:  POST /kits {alcance:'MUNICIPAL', id_municipio:<su municipio>}
+   - Rol 1/2 VIDECI:       POST /kits {alcance:'DEPARTAMENTAL'|'ZONA'|'NACIONAL'}
+   (Un municipio puede tener varios kits por categoría de ayuda)
+4. Calcular necesidades desde kit × empadronamiento
+   - POST /kits/calcular-necesidades {id_evento_rida, dry_run:true}
+   - Revisar por_localidad, perfiles_vulnerables, alertas
+   - POST /kits/calcular-necesidades {id_evento_rida, persistir_en_necesidad:true}
+   - Escribe en rida.necesidad (fuente='motor')
+5. Ajuste manual (si hace falta):
+   - PUT /rida/necesidades/necesidades/{id}  → pasa a fuente='manual'
+6. Reporte 1: ¿Qué se necesita? (solo lectura, sin stock)
+   - GET /reportes/que-se-necesita/{id_evento_rida}
+7. Reporte 2: ¿Qué puedo entregar ya? (con stock por nivel)
+   - GET /reportes/que-puedo-entregar/{id_evento_rida}?nivel_almacen=MUNICIPAL
+   - GET /reportes/que-puedo-entregar/{id_evento_rida}?nivel_almacen=DEPARTAMENTAL
+   - GET /reportes/que-puedo-entregar/{id_evento_rida}?nivel_almacen=NACIONAL
+8. Preview asignación:  POST /expedientes/{id}/asignacion/preview
+9. Confirmar:           POST /expedientes/{id}/asignacion/confirmar
+   - Persiste plan_asignacion, genera solicitud_apoyo por faltante
+   - Ahora el nivel 'determinacion' del workflow tiene gate 'plan_asignacion_vigente'
+10. Aprobar niveles (evaluacion → determinacion → autorizacion → almacen → despacho)
+11. Generar PECOSA por almacén (usa `consolidado`):
+    - POST /expedientes/{id}/orden-despacho
+    - o POST /almacenes/{id_almacen}/entregas (manual con el consolidado)
+12. Despawnar → acta → cierre (flujo actual intacto)
+13. Al recibir donación al nivel superior: NEA (flujo almacenes) → re-ejecutar
+    4/7/8/9 para cubrir el faltante.
 ```
 
 ---
 
-## 7. Dónde NO entra el motor
+## 7. Roles y permisos de escritura
 
-- **No** modifica `solicitud`, `entrega`, `almacen_stock`, `almacen_movimiento`.
-- **No** aprueba niveles del workflow (eso sigue por `motor_aprobacion`).
-- **No** reemplaza el `motor_necesidades` (v2.61) — ese motor **pre-carga**
-  necesidades; el motor de asignación **las consume**. Se pueden usar ambos:
-  correr `motor-necesidades` para generar las filas de necesidad y luego
-  `asignacion/preview|confirmar` para asignar contra stock.
-- **No** reserva stock: no existe tabla de reserva y `disponible` es el real.
-- **No** usa `regla_calculo_kit` / `detalle_parametro_kit` (v2.57). Esas tablas
-  quedan solo lectura histórica.
-
----
-
-## 8. Errores esperados
-
-| HTTP | Cuándo |
+| Acción | Roles |
 |---|---|
-| 401 | Sin token |
-| 403 | Usuario sin permiso RIDA, o fuera del scope geográfico de la solicitud |
-| 404 | Expediente/evento/kit/plan no encontrados |
-| 409 | Kit duplicado por código; plan ya anulado al intentar anularlo de nuevo |
-| 422 | `parametro_prioridad` sin `clave`; solicitud de apoyo sin `estado` |
+| POST/PUT/DELETE `/kits` con `alcance='NACIONAL'`/`DEPARTAMENTAL`/`ZONA` | 1, 2 |
+| POST/PUT/DELETE `/kits` con `alcance='MUNICIPAL'` **propio** | 1, 2, **6** (solo si `id_municipio = usuario.id_municipio`) |
+| POST/PUT/DELETE `/kits` con `alcance='MUNICIPAL'` ajeno | 1, 2 |
+| POST/PUT/DELETE `/parametros-prioridad` | 1, 2 |
+| POST/PUT/DELETE `/zonas-geograficas` | 1, 2 |
+| POST `/kits/calcular-necesidades` (sin persistir) | cualquier rol con RIDA.READ + scope |
+| POST `/kits/calcular-necesidades` (persistir=true) | roles con RIDA.CREATE + scope |
+| POST `/expedientes/{id}/asignacion/confirmar` | RIDA.UPDATE + scope |
+| PUT `/asignacion/solicitudes-apoyo/{id}` (cambiar estado) | RIDA.UPDATE + scope |
+| GET `/reportes/*`, `/kits` (lectura) | RIDA.READ + scope geográfico |
+
+**Scope geográfico**: rol 6 solo ve su municipio; rol 3/9/14 solo su departamento;
+rol 1/2/4 ven todo.
 
 ---
 
-## 9. Reporte de cobertura mejorado (v2.84)
-
-`cobertura_necesidades_rida` (almacenes) ahora acepta `id_almacen` y
-`desglosar_prioridad=true` para cortar el stock por almacén/territorio y
-desagregar por `prioridad` (1→2→3). Respuesta incluye `prioridad` por línea.
+## 8. Ejemplos reales (curl)
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" \
-  "$BASE/almacenes/reportes/cobertura-necesidades?id_evento_rida=15&desglosar_prioridad=true" | jq
+TOKEN=$(curl -s -X POST -H "Content-Type: application/json" \
+  -d '{"usuario":"UGRSCZ","contrasena":"12345678"}' \
+  http://localhost:8000/api/v2/auth/login | jq -r .data.access_token)
+B="Authorization: Bearer $TOKEN"
+BASE=http://localhost:8000/api/v2/ayuda-humanitaria
+
+# (1) Registrar kit municipal propio (rol 6, municipio 70101)
+curl -X POST -H "$B" -H "Content-Type: application/json" \
+  -d '{"codigo":"KIT-SCZ-INUN-01","nombre":"Kit inundación SCZ",
+       "alcance":"MUNICIPAL","id_municipio":70101,"objetivo":"POR_FAMILIA",
+       "detalles":[
+         {"id_articulo":15,"cantidad_base":2.0,"unidad_base":"POR_PERSONA","condicion":"TODOS"},
+         {"id_articulo":23,"cantidad_base":1.0,"unidad_base":"POR_FAMILIA","condicion":"TODOS"}
+       ]}' \
+  "$BASE/kits" | jq '.data.id_kit'
+
+# (2) Preview de necesidades calculadas (sin escribir)
+curl -X POST -H "$B" -H "Content-Type: application/json" \
+  -d '{"id_evento_rida":15}' \
+  "$BASE/kits/calcular-necesidades" \
+  | jq '.data | {totales:.totales, localidades:[.por_localidad[] | .localidad]}'
+
+# (3) Persistir en rida.necesidad (fuente='motor')
+curl -X POST -H "$B" -H "Content-Type: application/json" \
+  -d '{"id_evento_rida":15,"persistir_en_necesidad":true}' \
+  "$BASE/kits/calcular-necesidades" | jq '.data.persistidas'
+
+# (4) Reporte 1: ¿Qué se necesita?
+curl -H "$B" "$BASE/reportes/que-se-necesita/15" \
+  | jq '.data | {totales, localidades:[.por_localidad[] | {loc:.localidad, req:.totales_localidad.requerido, vulnerables:[.por_perfil_vulnerable[]|select(.resaltar==true)|.perfil]}]}'
+
+# (5) Reporte 2: ¿Qué puedo entregar? (municipio + depto + nacional)
+curl -H "$B" "$BASE/reportes/que-puedo-entregar/15" \
+  | jq '.data | {municipio:.municipio.municipio, n_propios:(.municipio.almacenes_propios|length), totales:.totales, brecha:.brecha_por_nivel}'
+
+# (6) Reporte 2 acotado a lo que el MUNICIPIO PUEDE atender sin escalar
+curl -H "$B" "$BASE/reportes/que-puedo-entregar/15?nivel_almacen=MUNICIPAL" \
+  | jq '.data.totales | {req:.requerido, asig:.asignado, fal:.faltante, cob:.cobertura_pct}'
+
+# (7) Confirmar plan (persiste trazabilidad + solicitud_apoyo)
+curl -X POST -H "$B" -H "Content-Type: application/json" -d '{}' \
+  "$BASE/expedientes/2/asignacion/confirmar" | jq '.data.id_plan'
+
+# (8) Ver plan con detalle por localidad
+PLAN=$(curl -s -X POST -H "$B" -H "Content-Type: application/json" -d '{}' \
+  "$BASE/expedientes/2/asignacion/confirmar" | jq -r '.data.id_plan')
+curl -H "$B" "$BASE/asignacion/planes/$PLAN/localidades" | jq '.data'
+curl -H "$B" "$BASE/asignacion/planes/$PLAN/consolidado" | jq '.data'
+curl -H "$B" "$BASE/asignacion/planes/$PLAN/faltantes" | jq '.data'
+
+# (9) Solicitudes de apoyo generadas
+curl -H "$B" "$BASE/asignacion/solicitudes-apoyo?estado=PENDIENTE&id_plan=$PLAN" \
+  | jq '[.data[] | {articulo:.articulo, faltante:.cantidad_faltante, destino:.nivel_destino}]'
 ```
 
 ---
 
-## 10. Pendientes explícitos (marcados "PENDIENTE")
+## 9. Diferencia clave vs v2.84
 
-- Integrar `necesidad.estado=true` automáticamente al cerrar acta si la brecha
-  quedó en cero (hoy es manual vía `PUT /rida/necesidades/necesidades/{id}`).
-- End-point `POST /expedientes/{id}/ordenes-despacho/generar-desde-plan` (una
-  sola PECOSA por almacén desde el `consolidado`). Hoy se arma a mano leyendo
-  el consolidado y llamando `crear_pecosa`.
-- Perfiles por nivel para confirmar/escalar (`solicitud_apoyo`) alineados con
-  los roles 1/2/3/9/14 del workflow `AYUDA_HUMANITARIA`.
-- Peso/volumen unitario por artículo: validar con el catálogo oficial de
-  VIDECI para que la estimación de camiones sea precisa (hoy 3.5 t / 20 m³ por
-  default).
+| Antes (v2.84) | Ahora (v2.85) |
+|---|---|
+| Dos motores: `motor.py` + `motor_necesidades.py` + `motor_asignacion.py` | **Un motor único**: `motor_asignacion.py` con 2 funciones |
+| `cat_kit` sin geografía | `cat_kit` con alcance + `id_municipio`/`id_departamento`/`id_zona` |
+| `cat_kit_detalle.cantidad_por_persona` | `cantidad_base` + `unidad_base` (POR_PERSONA / POR_FAMILIA) |
+| `solicitud_articulo`, `ejecucion_calculo`, `regla_calculo_kit`, `regla_necesidad` | **DROP**; `plan_asignacion_detalle` es la trazabilidad |
+| `necesidad.fuente IN ('manual','motor')` donde 'motor' venía de `regla_necesidad` | 'motor' **es** `KIT × EMPADRONAMIENTO`. No hay `'motor_kit'` separado |
+| Salida plana (`consolidado` + `por_localidad` secundario) | Salida **RIDA → por_localidad → {artículo, perfil, prioridad}** |
+| Sin reporte de brecha | `GET /reportes/que-puedo-entregar` con `municipio` bloque dedicado + `brecha_por_nivel` |
+| Gate 'calculo_operativo' en workflow | Gate **'plan_asignacion_vigente'** |
 
-## 11. Control de cambios
+---
 
-| Fecha      | Versión | Cambios |
-|------------|---------|---------|
-| 2026-12-05 | v2.84.0 | Nuevo motor de asignación por necesidades con prioridad (Ley 602), escalamiento multinivel, kits BOM por persona, solicitud de apoyo y plan de abastecimiento. APIs bajo tag `RIDA > Asignación por Necesidades (v2.84)`. Motor-calculo (v2.57) pasa a solo lectura. |
+## 10. Errores esperados
+
+| HTTP | Detail | Cuándo |
+|---|---|---|
+| 401 | Token inválido o expirado | Sin sesión |
+| 403 | `Rol X no puede escribir kits` | Rol sin permiso para el alcance pedido |
+| 403 | `Rol 6 solo puede crear/editar kits de su municipio` | Alcance MUNICIPAL con `id_municipio` ajeno |
+| 403 | `Rol 6 solo puede crear/editar kits de alcance MUNICIPAL` | Rol 6 intentando crear DEPARTAMENTAL/ZONA/NACIONAL |
+| 403 | `Evento fuera del municipio del usuario` | Reporte para evento ajeno |
+| 404 | `Kit no encontrado` | GET/PUT/DELETE `/kits/{id}` inexistente |
+| 404 | `Evento RIDA no encontrado` | Reporte con id inválido |
+| 404 | `Zona no encontrada` | GET/PUT/DELETE `/zonas-geograficas/{id}` inexistente |
+| 409 | `Ya existe un kit con codigo <X>` | POST /kits duplicado |
+| 422 | `alcance MUNICIPAL exige id_municipio` | Body inconsistente |
+| 422 | `alcance NACIONAL no admite id_municipio/id_departamento/id_zona` | Body inconsistente |
+| 422 | `Se requiere id_evento_rida o id_solicitud` | Calcular-necesidades sin scope |
+
+---
+
+## 11. Reglas de negocio
+
+1. **Fuente de demanda = `rida.necesidad`** (no se inventa nada desde población).
+2. **Sin reserva**: no hay tabla de stock comprometido. Al despachar, si ya no
+   alcanza, la línea pasa a FALTANTE y se replanifica.
+3. **Vulnerables siempre visibles**: los 8 perfiles aparecen en cada reporte,
+   con `resaltar=true` si hay afectados (para PECOSA/UI).
+4. **Prioridad manda**: `necesidad.prioridad` (1 alta → 3 baja). Score solo
+   desempata. La prioridad se fija al persistir desde kit o manualmente.
+5. **Escalamiento automático**: al confirmar el plan, `solicitud_apoyo` se
+   crea para cada faltante con `nivel_destino` sugerido (MUNICIPAL→DEPARTAMENTAL,
+   DEPARTAMENTAL→NACIONAL, NACIONAL→OTRA_INSTANCIA).
+6. **Donaciones** (DS 2342 art.61): entran como NEA con `DONACION` (flujo
+   `almacenes`). Al recibirlas, se re-ejecuta `calcular-necesidades` (si cambió
+   el empadronamiento) o `asignacion/preview` (para cubrir brechas).
+7. **Trazabilidad** (DS 2342 art.67): cada línea de plan guarda `id_necesidad`,
+   `id_familia`, `id_articulo`, `id_almacen`, `id_entrega`, `perfil_vulnerables`,
+   `prioridad`, `score_vulnerabilidad`, `motivo_faltante`. El acta de entrega
+   actual (`registrar_acta`) firma por familia.
+
+---
+
+## 12. Pendientes explícitos
+
+- PENDIENTE: `POST /expedientes/{id}/pecosa/desde-plan/{id_plan}` (una PECOSA
+  por almacén desde `consolidado`). Hoy se arma a mano.
+- PENDIENTE: cerrar `necesidad.estado=true` automáticamente al confirmar acta
+  con brecha 0.
+- PENDIENTE: poblar `cat_zona_municipio` con los municipios oficiales de cada
+  región boliviana (semilla de zonas viene con `n_municipios=0`).
+- PENDIENTE: validar el campo `id_zona` de EDAN localidades cuando exista (hoy
+  se resuelve por `cat_zona_municipio`).
+- PENDIENTE: parametrizar capacidad de camión/volumen (hoy 3.5 t / 20 m³
+  hardcoded en `plan_abastecimiento_rida`).
+
+## 13. Control de cambios
+
+| Fecha | Versión | Cambios |
+|---|---|---|
+| 2026-12-05 | v2.84.0 | Primer motor need-driven con asignación por prioridad + multinivel. Tablas `cat_kit`, `plan_asignacion*`, `solicitud_apoyo*`, `parametro_prioridad`. |
+| 2026-12-05 | v2.85.0 | **Un motor único**. `cat_kit` geográfico (A3) + `cat_zona_geografica` + `cat_zona_municipio` + `unidad_base` POR_PERSONA/POR_FAMILIA. DROP `regla_calculo_kit`, `regla_necesidad`, `solicitud_articulo`, `ejecucion_calculo*`. Gate workflow `plan_asignacion_vigente`. Nuevos: `POST /kits/calcular-necesidades`, `GET /reportes/que-se-necesita`, `GET /reportes/que-puedo-entregar`, `GET /reportes/rida/{id}/localidades`, `GET/POST/PUT/DELETE /zonas-geograficas`. Salida reorganizada: **RIDA → localidad → artículo/perfil/prioridad**. |

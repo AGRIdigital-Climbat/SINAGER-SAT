@@ -3,7 +3,7 @@
 Prefijo: /ayuda-humanitaria (montado en /api/v2 por main.py).
 Contrato: AYUDA_HUMANITARIA_BACKEND.md v1.3.
 
-Orden de rutas: los catalogos (/estados, /aprobacion/cadena, /reglas-calculo)
+Orden de rutas: los catalogos (/estados, /aprobacion/cadena, /kits, /parametros-prioridad)
 van ANTES de /expedientes/{id_solicitud}: FastAPI resuelve en orden de
 declaracion y un id_solicitud tipado int se llevaria paths genericos.
 """
@@ -23,15 +23,12 @@ from ..motor_aprobacion import service as motor_service
 from ..motor_aprobacion.schemas import WorkflowAprobacionResponse
 from .schemas import (
     ActaRecepcionCreate, AprobacionAyudaRequest, AprobacionesAyudaResponse,
-    ArticuloUpdate, CalculoCabeceraResponse, CalculoDetalleResponse, CalculoRequest,
-    CalculoResponse, DespacharRequest, EvaluacionCreate, ExpedienteDetalleResponse,
-    ExpedienteResponse, EstadoRidaResponse, MotorCalculoRequest, OrdenDespachoCreate,
-    PrepararRequest, PublicarReglaRequest, ReglaCalculoKitCreate,
-    ReglaCalculoKitResponse, ReglaCalculoKitUpdate, ReglaValidacionResponse,
-    SimulacionReglaRequest, SimulacionReglaResponse, TransicionAyudaRequest,
-    ReglaVersionResponse, ReglaNecesidadCreate, ReglaNecesidadUpdate,
-    ReglaNecesidadResponse, MotorNecesidadesRequest, MotorNecesidadesResponse,
-    AsignacionRequest, KitCreate, KitUpdate,
+    AsignacionRequest, CalcularNecesidadesRequest,
+    DespacharRequest, EvaluacionCreate, ExpedienteDetalleResponse,
+    ExpedienteResponse, EstadoRidaResponse, KitCreate, KitUpdate,
+    OrdenDespachoCreate, PrepararRequest,
+    ReporteQuery, TransicionAyudaRequest,
+    ZonaGeograficaCreate, ZonaGeograficaUpdate,
 )
 
 router = APIRouter(
@@ -40,7 +37,7 @@ router = APIRouter(
 )
 
 TAG_AYUDA = "RIDA > Ayuda Humanitaria"
-TAG_ASIGN = "RIDA > Asignación por Necesidades (v2.84)"
+TAG_ASIGN = "RIDA > Asignación por Necesidades (v2.85)"
 ROLES_CONFIG = (1, 2)
 
 # Roles con alcance nacional en el listado; 5/9/14 -> departamento, 8 -> municipio
@@ -93,251 +90,9 @@ def listar_cadena_ayuda(db: Session = Depends(get_db)):
     return SuccessResponse(message="Cadena AH obtenida correctamente", data=data)
 
 
-@router.get("/reglas-calculo", tags=[TAG_AYUDA],
-            response_model=DataListResponse[ReglaCalculoKitResponse],
-            summary="Reglas del motor (kits) — completo, sin paginar")
-def listar_reglas(
-    id_articulo: int | None = Query(None, description="Filtrar por artículo del kit"),
-    criterio_aplicacion: str | None = Query(
-        None, description="POR_FAMILIA | POR_INTEGRANTE | POR_CONDICION_ESPECIAL"),
-    estado: str | None = Query(
-        None, description="Filtrar por estado del ciclo de vida: borrador | publicada"),
-    db: Session = Depends(get_db),
-):
-    data = service.listar_reglas(db, id_articulo, criterio_aplicacion, estado=estado)
-    return DataListResponse(message="Reglas listadas correctamente", data=data, total=len(data))
-
-
-@router.post("/reglas-calculo", tags=[TAG_AYUDA], status_code=201,
-             response_model=DataItemResponse[ReglaCalculoKitResponse],
-             dependencies=[Depends(require_rol(*ROLES_CONFIG))],
-             summary="Crear regla (kit) de cálculo")
-def crear_regla(body: ReglaCalculoKitCreate, db: Session = Depends(get_db),
-                _user=Depends(get_current_user)):
-    return DataItemResponse(message="Regla creada correctamente",
-                            data=service.crear_regla(db, body))
-
-
-@router.put("/reglas-calculo/{id_regla}", tags=[TAG_AYUDA],
-            response_model=DataItemResponse[ReglaCalculoKitResponse],
-            dependencies=[Depends(require_rol(*ROLES_CONFIG))],
-            summary="Actualizar regla (kit) de cálculo")
-def actualizar_regla(id_regla: int, body: ReglaCalculoKitUpdate,
-                     db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    return DataItemResponse(message="Regla actualizada correctamente",
-                            data=service.actualizar_regla(db, id_regla, body))
-
-
-@router.delete("/reglas-calculo/{id_regla}", tags=[TAG_AYUDA],
-               response_model=MessageResponse,
-               dependencies=[Depends(require_rol(*ROLES_CONFIG))],
-               summary="Eliminar regla de cálculo",
-               description="409 si la regla ya generó artículos: desactivarla (activo=false).")
-def eliminar_regla(id_regla: int, db: Session = Depends(get_db),
-                   _user=Depends(get_current_user)):
-    service.eliminar_regla(db, id_regla)
-    return MessageResponse(message="Regla eliminada correctamente", id=id_regla)
-
-
-@router.get("/reglas-calculo/{id_regla}", tags=[TAG_AYUDA],
-            response_model=DataItemResponse[ReglaCalculoKitResponse],
-            summary="Consultar una regla (kit) con su estado y versión")
-def get_regla(id_regla: int, db: Session = Depends(get_db)):
-    return DataItemResponse(message="Regla consultada correctamente",
-                            data=service.get_regla(db, id_regla))
-
-
-@router.post("/reglas-calculo/{id_regla}/validar", tags=[TAG_AYUDA],
-             response_model=DataItemResponse[ReglaValidacionResponse],
-             summary="Validar estructura y parámetros de la regla (sin publicar)",
-             description="Corre las validaciones completas (nombre, artículos "
-                         "habilitados, criterios, rangos) SIN modificar nada. "
-                         "200 si es válida; **422** con `{valida:false, errores[], "
-                         "advertencias[], resumen{}}` si no lo es.")
-def validar_regla(id_regla: int, db: Session = Depends(get_db),
-                  _user=Depends(get_current_user)):
-    return DataItemResponse(message="Regla validada correctamente",
-                            data=service.validar_regla(db, id_regla))
-
-
-@router.post("/reglas-calculo/{id_regla}/simular", tags=[TAG_AYUDA],
-             response_model=DataItemResponse[SimulacionReglaResponse],
-             summary="Probar la fórmula de la regla sin registrar nada",
-             description="Ejecuta la fórmula del kit con una población sintética "
-                         "(default 1 familia/integrante) y parámetros opcionales. "
-                         "NO persiste: no crea necesidades, no reserva existencias "
-                         "ni genera salidas de almacén.")
-def simular_regla(id_regla: int, body: SimulacionReglaRequest | None = None,
-                  db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    return DataItemResponse(message="Simulación ejecutada",
-                            data=service.simular_regla(db, id_regla, body))
-
-
-@router.post("/reglas-calculo/{id_regla}/publicar", tags=[TAG_AYUDA],
-             response_model=DataItemResponse[dict],
-             dependencies=[Depends(require_rol(*ROLES_CONFIG))],
-             summary="Publicar una versión validada de la regla",
-             description="Solo roles 1,2. Exige `{\"confirmar\": true}` y que la "
-                         "regla valide (422 si no). Crea una versión inmutable "
-                         "(snapshot JSONB) y habilita la regla para el motor. "
-                         "Editar una regla publicada la devuelve a borrador: hay "
-                         "que publicar de nuevo (nueva versión) para que el motor "
-                         "use los cambios.")
-def publicar_regla(id_regla: int, body: PublicarReglaRequest,
-                   db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    user = _user
-    return DataItemResponse(
-        message="Regla publicada correctamente",
-        data=service.publicar_regla(db, id_regla, body,
-                                    user.get("id_usuario") if user else None))
-
-
-@router.get("/reglas-calculo/{id_regla}/versiones", tags=[TAG_AYUDA],
-            response_model=DataListResponse[ReglaVersionResponse],
-            summary="Versiones publicadas de la regla (la más reciente primero)",
-            description="Cada publicación guarda la configuración exacta "
-                        "(JSONB) para reproducir cálculos históricos.")
-def listar_versiones(id_regla: int, db: Session = Depends(get_db)):
-    data = service.listar_versiones(db, id_regla)
-    return DataListResponse(message="Versiones listadas correctamente",
-                            data=data, total=len(data))
-
-
 # ---------------------------------------------------------------------------
 #  Reglas del motor de NECESIDADES (v2.61.0): catalogo -> COMPLETO
 # ---------------------------------------------------------------------------
-
-@router.get("/reglas-necesidad", tags=[TAG_AYUDA],
-            response_model=DataListResponse[ReglaNecesidadResponse],
-            summary="Reglas del motor de necesidades — completo, sin paginar")
-def listar_reglas_necesidad(
-    activo: bool | None = Query(None, description="Filtrar por activo"),
-    criterio_aplicacion: str | None = Query(
-        None, description="POR_FAMILIA | POR_INTEGRANTE | POR_CONDICION_ESPECIAL"),
-    id_categoria_ayuda: int | None = Query(None, description="Filtrar por categoría"),
-    db: Session = Depends(get_db),
-):
-    data = service.listar_reglas_necesidad(
-        db, activo=activo, criterio_aplicacion=criterio_aplicacion,
-        id_categoria_ayuda=id_categoria_ayuda)
-    return DataListResponse(message="Reglas de necesidad listadas correctamente",
-                            data=data, total=len(data))
-
-
-@router.post("/reglas-necesidad", tags=[TAG_AYUDA], status_code=201,
-             response_model=DataItemResponse[ReglaNecesidadResponse],
-             dependencies=[Depends(require_rol(*ROLES_CONFIG))],
-             summary="Crear regla de necesidad")
-def crear_regla_necesidad(body: ReglaNecesidadCreate,
-                          db: Session = Depends(get_db),
-                          _user=Depends(get_current_user)):
-    return DataItemResponse(message="Regla de necesidad creada correctamente",
-                            data=service.crear_regla_necesidad(db, body))
-
-
-@router.get("/reglas-necesidad/{id_regla_necesidad}", tags=[TAG_AYUDA],
-            response_model=DataItemResponse[ReglaNecesidadResponse],
-            summary="Consultar una regla de necesidad")
-def get_regla_necesidad(id_regla_necesidad: int, db: Session = Depends(get_db)):
-    return DataItemResponse(
-        message="Regla de necesidad consultada correctamente",
-        data=service.get_regla_necesidad(db, id_regla_necesidad))
-
-
-@router.put("/reglas-necesidad/{id_regla_necesidad}", tags=[TAG_AYUDA],
-            response_model=DataItemResponse[ReglaNecesidadResponse],
-            dependencies=[Depends(require_rol(*ROLES_CONFIG))],
-            summary="Actualizar regla de necesidad")
-def actualizar_regla_necesidad(id_regla_necesidad: int,
-                               body: ReglaNecesidadUpdate,
-                               db: Session = Depends(get_db),
-                               _user=Depends(get_current_user)):
-    return DataItemResponse(
-        message="Regla de necesidad actualizada correctamente",
-        data=service.actualizar_regla_necesidad(db, id_regla_necesidad, body))
-
-
-@router.delete("/reglas-necesidad/{id_regla_necesidad}", tags=[TAG_AYUDA],
-               response_model=MessageResponse,
-               dependencies=[Depends(require_rol(*ROLES_CONFIG))],
-               summary="Eliminar regla de necesidad",
-               description="409 si la regla ya generó necesidades: desactivarla "
-                           "(activo=false).")
-def eliminar_regla_necesidad(id_regla_necesidad: int,
-                             db: Session = Depends(get_db),
-                             _user=Depends(get_current_user)):
-    service.eliminar_regla_necesidad(db, id_regla_necesidad)
-    return MessageResponse(message="Regla de necesidad eliminada correctamente",
-                           id=id_regla_necesidad)
-
-
-@router.post("/calculos", tags=[TAG_AYUDA],
-             response_model=DataItemResponse[CalculoResponse],
-             summary="Ejecutar el motor de cálculo (previsualizacion | operativo)",
-             description=(
-                 "Contrato v2.58.0. Ejecuta los kits publicados sobre las familias "
-                 "del expediente.\n\n"
-                 "- `modo: previsualizacion` (default): calcula y devuelve "
-                 "`resultados` POR FAMILIA + totales en `articulos`; **no persiste** "
-                 "ni deja historial (`calculo_id: null`).\n"
-                 "- `modo: operativo`: exige etapa EN_APROBACION (409 si no), hace "
-                 "el upsert de `solicitud_articulo` (mismas reglas: manual no se "
-                 "pisa salvo `forzar`) y registra la ejecución con su `calculo_id`.\n"
-                 "- `familias[]`: subset para previsualizacion (404 si alguna no "
-                 "pertenece al evento; en operativo no se admite).\n"
-                 "- `reglas[]`: subset por `{id_regla, numero_version?}`; la "
-                 "versión pedida se ejecuta desde su snapshot (404/409 si no "
-                 "existe o está en borrador). Omitir = todas las publicadas y activas.\n\n"
-                 "El inventario NO interviene en la fórmula: primero se calculan y "
-                 "validan las necesidades; la disponibilidad se comprueba después "
-                 "de la aprobación (`inventario_consultado: false`)."))
-def crear_calculo(body: CalculoRequest, db: Session = Depends(get_db),
-                  _user=Depends(get_current_user)):
-    return DataItemResponse(message="Cálculo ejecutado",
-                            data=service.crear_calculo(db, body, _user))
-
-
-@router.get("/calculos", tags=[TAG_AYUDA],
-            response_model=DataListResponse[CalculoCabeceraResponse],
-            summary="Historial de ejecuciones de un expediente (recientes primero)")
-def listar_calculos(
-    id_solicitud: int = Query(..., description="Expediente del historial"),
-    limit: int = Query(100, ge=1, le=500,
-                       description="Cantidad a devolver (las más recientes primero)"),
-    skip: int = Query(0, ge=0, description="Saltar registros (paginación, sólo con limit)"),
-    todos: bool = Query(False, description="Devolver todas sin paginar"),
-    db: Session = Depends(get_db), _user=Depends(get_current_user),
-):
-    """Historial de ejecuciones del motor para un expediente.
-
-    - `limit`: cantidad; siempre entrega las más recientes primero.
-    - `todos=true`: ignora `limit`/`skip` y devuelve el conjunto completo.
-    - `skip`: offset, sólo tiene sentido junto a `limit`.
-    """
-    data, total = service.listar_calculos(db, id_solicitud, _user,
-                                          limit=limit, skip=skip, todos=todos)
-    return DataListResponse(message="Ejecuciones listadas correctamente",
-                            data=data, total=total)
-
-
-@router.get("/calculos/{id_calculo}", tags=[TAG_AYUDA],
-            response_model=DataItemResponse[CalculoCabeceraResponse],
-            summary="Consultar una ejecución del motor")
-def get_calculo(id_calculo: UUID, db: Session = Depends(get_db),
-                _user=Depends(get_current_user)):
-    return DataItemResponse(message="Ejecución consultada correctamente",
-                            data=service.get_calculo(db, id_calculo, _user))
-
-
-@router.get("/calculos/{id_calculo}/detalle", tags=[TAG_AYUDA],
-            response_model=DataListResponse[CalculoDetalleResponse],
-            summary="Resultados de la ejecución por familia y artículo")
-def get_calculo_detalle(id_calculo: UUID, db: Session = Depends(get_db),
-                        _user=Depends(get_current_user)):
-    data = service.get_calculo_detalle(db, id_calculo, _user)
-    return DataListResponse(message="Detalle de la ejecución",
-                            data=data, total=len(data))
-
 
 # ---------------------------------------------------------------------------
 #  Work Queue
@@ -455,64 +210,6 @@ def guardar_evaluacion(id_solicitud: int, body: EvaluacionCreate,
     return DataItemResponse(message="Evaluación registrada", data=data)
 
 
-@router.post("/expedientes/{id_solicitud}/motor-calculo/preview", tags=[TAG_AYUDA],
-             summary="Paso 5 (vista dinámica): ejecutar kits SIN persistir",
-             description="Ejecuta los kits activos de `regla_calculo_kit` contra la "
-                         "población del expediente y devuelve el resultado calculado "
-                         "(una fila por DETALLE en `calculados` y el total por artículo "
-                         "en `articulos`). No escribe nada: es la vista previa del frontend.")
-def preview_motor(id_solicitud: int, db: Session = Depends(get_db),
-                  _user=Depends(get_current_user)):
-    return {"success": True, "message": "Cálculo previsualizado",
-            "data": service.ejecutar_motor_calculo(db, id_solicitud, _user, persistir=False)}
-
-
-@router.post("/expedientes/{id_solicitud}/motor-calculo", tags=[TAG_AYUDA],
-             summary="Paso 5: ejecutar motor (kits) + poblar solicitud_articulo",
-             description="Ejecuta los kits, SUMA las cantidades por artículo y hace "
-                         "upsert en `solicitud_articulo` con `fuente='motor'`. Las "
-                         "filas `fuente='manual'` NO se tocan salvo `{\"forzar\": true}`. "
-                         "No aprueba nivel.")
-def ejecutar_motor(id_solicitud: int, body: MotorCalculoRequest | None = None,
-                   db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    forzar = body.forzar if body else False
-    return {"success": True, "message": "Motor de cálculo ejecutado",
-            "data": service.ejecutar_motor_calculo(db, id_solicitud, _user, forzar, True)}
-
-
-@router.post("/expedientes/{id_solicitud}/motor-necesidades/preview", tags=[TAG_AYUDA],
-             response_model=DataItemResponse[MotorNecesidadesResponse],
-             summary="Motor de necesidades (vista previa): calcular SIN persistir",
-             description="Evalúa las reglas ACTIVAS de `regla_necesidad` contra la "
-                         "población del expediente y devuelve una fila por familia y "
-                         "artículo (`ceil(cantidad_base × días × población_familia)`). "
-                         "No escribe nada.")
-def preview_motor_necesidades(id_solicitud: int, db: Session = Depends(get_db),
-                              _user=Depends(get_current_user)):
-    return DataItemResponse(
-        message="Necesidades previsualizadas",
-        data=service.preview_motor_necesidades(db, id_solicitud, _user))
-
-
-@router.post("/expedientes/{id_solicitud}/motor-necesidades", tags=[TAG_AYUDA],
-             response_model=DataItemResponse[MotorNecesidadesResponse],
-             summary="Motor de necesidades: calcular y persistir",
-             description="Calcula y persiste en `rida.necesidad` con `fuente='motor'`. "
-                         "El motor manda: reemplaza las necesidades manuales de las "
-                         "categorías que cubre para cada familia y las filas de motor "
-                         "previas del evento. Requiere etapa ENVIADA o EN_APROBACION "
-                         "(409 si no). `forzar` se acepta por contrato y no cambia la "
-                         "semántica: el motor siempre sobrescribe.")
-def ejecutar_motor_necesidades(id_solicitud: int,
-                               body: MotorNecesidadesRequest | None = None,
-                               db: Session = Depends(get_db),
-                               _user=Depends(get_current_user)):
-    return DataItemResponse(
-        message="Motor de necesidades ejecutado",
-        data=service.ejecutar_motor_necesidades(db, id_solicitud, _user))
-
-
-
 # ===========================================================================
 #  MOTOR NUEVO v2.84: ASIGNACIÓN POR NECESIDADES (Ley 602 / DS 2342)
 #  Fuente: rida.necesidad (empadronamiento). Kit=BOM por persona (opcional).
@@ -520,28 +217,38 @@ def ejecutar_motor_necesidades(id_solicitud: int,
 # ===========================================================================
 
 @router.get("/kits", tags=[TAG_ASIGN],
-            summary="Kits (BOM por persona). Listado dinámico")
+            summary="Kits geográficos (BOM por persona/familia). Listado dinámico")
 def listar_kits(
     limit: int = Query(100, ge=1, le=500, description="Cantidad (más recientes primero)"),
     skip: int = Query(0, ge=0, description="Saltar registros"),
     todos: bool = Query(False, description="Sin paginar (catálogo completo)"),
     id_categoria_ayuda: int | None = Query(None, description="Filtrar por categoría de ayuda"),
-    objetivo: str | None = Query(None, description="POR_PERSONA | POR_FAMILIA"),
+    alcance: str | None = Query(None, description="MUNICIPAL | DEPARTAMENTAL | ZONA | NACIONAL"),
+    municipio: int | None = Query(None, description="Kits aplicables a este municipio (incluye sus ZONA y DEPARTAMENTAL y NACIONAL)"),
+    departamento: int | None = Query(None, description="Kits del departamento"),
+    zona: int | None = Query(None, description="Kits de la zona geográfica"),
+    objetivo: str | None = Query(None, description="POR_PERSONA | POR_FAMILIA (kit-level)"),
     q: str | None = Query(None, description="Buscar por código/nombre"),
     activo: bool | None = Query(None, description="Filtrar por activo/inactivo"),
     db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    """Lista de kits. `todos=true` ignora limit/skip. Orden: fecha_creacion DESC."""
+    """Lista de kits con alcance geográfico. `todos=true` ignora limit/skip.
+    Orden: fecha_creacion DESC. Si viene `municipio`, se devuelven los kits
+    aplicables (incluye los de su zona/departamento/nacionales)."""
     data, total = service.listar_kits(db, limit=limit, skip=skip, todos=todos,
-                                      id_categoria_ayuda=id_categoria_ayuda,
-                                      objetivo=objetivo, q=q, activo=activo)
+                                       id_categoria_ayuda=id_categoria_ayuda,
+                                       alcance=alcance, municipio=municipio,
+                                       departamento=departamento, zona=zona,
+                                       objetivo=objetivo, q=q, activo=activo)
     return {"success": True, "message": "Kits listados", "data": data, "total": total}
 
 
 @router.post("/kits", tags=[TAG_ASIGN], status_code=201,
-             dependencies=[Depends(require_rol(*ROLES_CONFIG))],
-             summary="Crear kit (BOM por persona) [roles 1/2]")
+             summary="Crear kit geográfico (alcance MUNICIPAL/DEPARTAMENTAL/ZONA/NACIONAL)")
 def crear_kit(body: KitCreate, db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    return {"success": True, "message": "Kit creado", "data": service.crear_kit(db, body.model_dump())}
+    """Roles 1/2: cualquier alcance. Rol 6 UGR Municipal: solo MUNICIPAL con
+    id_municipio == municipio del usuario."""
+    return {"success": True, "message": "Kit creado",
+            "data": service.crear_kit(db, body.model_dump(), user=_user)}
 
 
 @router.get("/kits/{id_kit}", tags=[TAG_ASIGN], summary="Detalle de kit")
@@ -550,11 +257,24 @@ def obtener_kit(id_kit: int, db: Session = Depends(get_db), _user=Depends(get_cu
 
 
 @router.put("/kits/{id_kit}", tags=[TAG_ASIGN],
-            dependencies=[Depends(require_rol(*ROLES_CONFIG))],
-            summary="Actualizar kit [roles 1/2]")
+            summary="Actualizar kit [1/2 global; 6 si MUNICIPAL propio]")
 def actualizar_kit(id_kit: int, body: KitUpdate, db: Session = Depends(get_db), _user=Depends(get_current_user)):
     return {"success": True, "message": "Kit actualizado",
-            "data": service.actualizar_kit(db, id_kit, body.model_dump(exclude_unset=True))}
+            "data": service.actualizar_kit(db, id_kit, body.model_dump(exclude_unset=True), user=_user)}
+
+
+@router.delete("/kits/{id_kit}", tags=[TAG_ASIGN],
+               summary="Borrado lógico de kit [1/2 global; 6 si MUNICIPAL propio]")
+def desactivar_kit(id_kit: int, db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    return {"success": True, "message": "Kit desactivado",
+            "data": service.desactivar_kit(db, id_kit, user=_user)}
+
+
+@router.get("/kits/{id_kit}/aplicable-municipios", tags=[TAG_ASIGN],
+            summary="Municipios donde aplica el kit (expande ZONA si aplica)")
+def applicable_municipios(id_kit: int, db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    return {"success": True, "message": "Municipios aplicables",
+            "data": service.listar_municipios_donde_aplica_kit(db, id_kit)}
 
 
 @router.post("/kits/{id_kit}/calcular-familia/{id_familia}", tags=[TAG_ASIGN],
@@ -563,6 +283,165 @@ def calcular_kit_familia(id_kit: int, id_familia: int, db: Session = Depends(get
                          _user=Depends(get_current_user)):
     return {"success": True, "message": "Cálculo por familia",
             "data": service.calcular_necesidad_kit_familia(db, id_familia, id_kit)}
+
+
+# ---- MOTOR UNICO v2.85: calcular necesidades desde kits x empadronamiento ----
+
+@router.post("/kits/calcular-necesidades", tags=[TAG_ASIGN],
+             summary="Etapa 1: calcular necesidades desde kit x empadronamiento (RIDA -> localidad -> perfil vulnerable)")
+def calcular_necesidades(body: CalcularNecesidadesRequest,
+                          db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    """NO asigna stock ni genera plan. Devuelve el requerimiento calculado.
+    Si `persistir_en_necesidad=true` materializa en rida.necesidad
+    (fuente='motor'). No pisa filas 'manual' salvo `forzar_manual=true`."""
+    data = service.calcular_necesidades_desde_kits(db, body.model_dump(exclude_unset=True), _user)
+    return {"success": True, "message": "Necesidades calculadas", "data": data}
+
+
+# ---- Zonas geograficas (catálogo A3) ----
+
+@router.get("/zonas-geograficas", tags=[TAG_ASIGN],
+            summary="Catálogo de zonas geográficas (COMPLETO)")
+def listar_zonas(solo_activos: bool = Query(False),
+                  db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    """Catálogo pequeño: sin paginar (skill listados)."""
+    data = service.listar_zonas_geograficas(db, solo_activos=solo_activos)
+    return {"success": True, "message": "Zonas listadas", "data": data, "total": len(data)}
+
+
+@router.get("/zonas-geograficas/{id_zona}/municipios", tags=[TAG_ASIGN],
+            summary="Municipios asociados a una zona")
+def municipios_zona(id_zona: int, db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    data = service.listar_municipios_de_zona(db, id_zona)
+    return {"success": True, "message": "Municipios de la zona", "data": data, "total": len(data)}
+
+
+@router.post("/zonas-geograficas", tags=[TAG_ASIGN], status_code=201,
+             dependencies=[Depends(require_rol(*ROLES_CONFIG))],
+             summary="Crear zona geográfica [1/2]")
+def crear_zona(body: ZonaGeograficaCreate, db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    return {"success": True, "message": "Zona creada",
+            "data": service.crear_zona_geografica(db, body.model_dump())}
+
+
+@router.put("/zonas-geograficas/{id_zona}", tags=[TAG_ASIGN],
+            dependencies=[Depends(require_rol(*ROLES_CONFIG))],
+            summary="Actualizar zona [1/2]")
+def actualizar_zona(id_zona: int, body: ZonaGeograficaUpdate,
+                     db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    return {"success": True, "message": "Zona actualizada",
+            "data": service.actualizar_zona_geografica(db, id_zona, body.model_dump(exclude_unset=True))}
+
+
+@router.delete("/zonas-geograficas/{id_zona}", tags=[TAG_ASIGN],
+               dependencies=[Depends(require_rol(*ROLES_CONFIG))],
+               summary="Borrado lógico de zona [1/2]")
+def desactivar_zona(id_zona: int, db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    return {"success": True, "message": "Zona desactivada",
+            "data": service.desactivar_zona_geografica(db, id_zona)}
+
+
+@router.post("/zonas-geograficas/{id_zona}/municipios", tags=[TAG_ASIGN],
+             dependencies=[Depends(require_rol(*ROLES_CONFIG))],
+             summary="Asociar municipios a la zona [1/2]")
+def asociar_municipios(id_zona: int, body: dict, db: Session = Depends(get_db),
+                        _user=Depends(get_current_user)):
+    ids = body.get("id_municipios") or []
+    return {"success": True, "message": "Municipios asociados",
+            "data": service.asociar_municipios_zona(db, id_zona, ids)}
+
+
+@router.delete("/zonas-geograficas/{id_zona}/municipios/{id_municipio}", tags=[TAG_ASIGN],
+               dependencies=[Depends(require_rol(*ROLES_CONFIG))],
+               summary="Desasociar municipio de la zona [1/2]")
+def desasociar_municipio(id_zona: int, id_municipio: int, db: Session = Depends(get_db),
+                          _user=Depends(get_current_user)):
+    return {"success": True, "message": "Municipio desasociado",
+            "data": service.desasociar_municipio_zona(db, id_zona, id_municipio)}
+
+
+# ---- REPORTES 1 y 2 ----
+
+@router.get("/reportes/que-se-necesita/{id_evento_rida}", tags=[TAG_ASIGN],
+            summary="Reporte 1: ¿Qué se necesita? (kit x empadronamiento, sin stock)")
+def reporte_que_se_necesita(
+    id_evento_rida: int,
+    municipio: int | None = Query(None, description="Override municipio (default: el del evento)"),
+    id_edan_localidad: int | None = Query(None, description="Filtrar a una localidad"),
+    id_categoria_ayuda: int | None = Query(None),
+    prioridad: int | None = Query(None, ge=1, le=3),
+    con_desglose_personas: bool = Query(False, description="Opt-in: desglose por integrante"),
+    incluir_familias: bool = Query(True),
+    limit_familias: int = Query(20, ge=1, le=500),
+    limit_articulos: int = Query(50, ge=1, le=500),
+    todos: bool = Query(False, description="Sin paginar sub-listados"),
+    db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    """Reporte de requerimientos del RIDA sin mirar stock. Salida por_rida ->
+    por_localidad -> {por_articulo, por_perfil_vulnerable, por_prioridad}.
+    Los perfiles vulnerables siempre vienen (Ley 602 art.5.7) con resaltar=true
+    si tienen afectados."""
+    filtros = {k: v for k, v in {
+        "municipio": municipio, "id_edan_localidad": id_edan_localidad,
+        "id_categoria_ayuda": id_categoria_ayuda, "prioridad": prioridad,
+        "con_desglose_personas": con_desglose_personas,
+        "incluir_familias": incluir_familias, "limit_familias": limit_familias,
+        "limit_articulos": limit_articulos, "todos": todos,
+    }.items() if v is not None}
+    data = service.reporte_que_se_necesita(db, id_evento_rida, filtros, _user)
+    return {"success": True, "message": "Reporte necesidades", "data": data}
+
+
+@router.get("/reportes/que-puedo-entregar/{id_evento_rida}", tags=[TAG_ASIGN],
+            summary="Reporte 2: ¿Qué puedo entregar ya? (necesidad x stock municipal->depto->nacional)")
+def reporte_que_puedo_entregar(
+    id_evento_rida: int,
+    municipio: int | None = Query(None, description="Override municipio (default: el del evento)"),
+    departamento: int | None = Query(None, description="Override departamento"),
+    id_edan_localidad: int | None = Query(None),
+    id_categoria_ayuda: int | None = Query(None),
+    prioridad: int | None = Query(None, ge=1, le=3),
+    nivel_almacen: str | None = Query(None, description="Solo stock de este nivel: MUNICIPAL | DEPARTAMENTAL | NACIONAL"),
+    con_desglose_personas: bool = Query(False),
+    incluir_familias: bool = Query(True),
+    limit_familias: int = Query(20, ge=1, le=500),
+    limit_articulos: int = Query(50, ge=1, le=500),
+    todos: bool = Query(False),
+    db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    """Reporte con comparacion necesidad vs stock. Resalta el municipio del
+    evento: almacenes_propios, disponible_municipal, disponible_departamental,
+    disponible_nacional, brecha_por_nivel. Reutiliza plan_vigente si existe
+    (no reserva: el stock no se bloquea)."""
+    filtros = {k: v for k, v in {
+        "municipio": municipio, "departamento": departamento,
+        "id_edan_localidad": id_edan_localidad,
+        "id_categoria_ayuda": id_categoria_ayuda, "prioridad": prioridad,
+        "nivel_almacen": nivel_almacen, "con_desglose_personas": con_desglose_personas,
+        "incluir_familias": incluir_familias, "limit_familias": limit_familias,
+        "limit_articulos": limit_articulos, "todos": todos,
+    }.items() if v is not None}
+    data = service.reporte_que_puedo_entregar(db, id_evento_rida, filtros, _user)
+    return {"success": True, "message": "Reporte entrega", "data": data}
+
+
+@router.get("/reportes/rida/{id_evento_rida}/localidades", tags=[TAG_ASIGN],
+            summary="Listado dinámico de localidades del RIDA (drill-down)")
+def reporte_localidades(
+    id_evento_rida: int,
+    limit: int = Query(50, ge=1, le=500, description="Cantidad (por faltante DESC)"),
+    skip: int = Query(0, ge=0),
+    todos: bool = Query(False),
+    municipio: int | None = Query(None),
+    prioridad: int | None = Query(None, ge=1, le=3),
+    con_resumen_articulos: bool = Query(False),
+    db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    """Disgregación paginable por localidad. Orden por faltante DESC,
+    prioridad_maxima ASC."""
+    data, total = service.reporte_localidades_paginadas(
+        db, id_evento_rida, limit=limit, skip=skip, todos=todos,
+        municipio=municipio, prioridad=prioridad,
+        con_resumen_articulos=con_resumen_articulos, user=_user)
+    return {"success": True, "message": "Localidades del RIDA",
+            "data": data, "total": total}
 
 
 # ---- Parámetros de vulnerabilidad (catálogo Ley 602 art.5.7) ----
@@ -720,17 +599,6 @@ def plan_abastecimiento(id_solicitud: int, body: AsignacionRequest | None = None
 # ---------------------------------------------------------------------------
 #  MOTOR ANTIGUO (POBLACIÓN×KIT) — DEPRECATED, no alimenta flujo operativo.
 # ---------------------------------------------------------------------------
-
-
-@router.put("/expedientes/{id_solicitud}/articulos/{id_articulo}", tags=[TAG_AYUDA],
-            summary="Paso 5: ajuste manual de un artículo",
-            description="Ajusta cantidad/aprobado/observaciones y marca la fila como "
-                        "`fuente='manual'` (el motor ya no la pisa salvo forzar). "
-                        "Si la fila no existe, la crea.")
-def actualizar_articulo(id_solicitud: int, id_articulo: int, body: ArticuloUpdate,
-                        db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    data = service.actualizar_articulo(db, id_solicitud, id_articulo, body, _user)
-    return {"success": True, "message": "Artículo actualizado", "data": data}
 
 
 @router.post("/expedientes/{id_solicitud}/autorizar", tags=[TAG_AYUDA],

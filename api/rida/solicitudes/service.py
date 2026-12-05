@@ -690,10 +690,11 @@ def _adjuntar_informe(db: Session, id_solicitud: int, id_modalidad: int, id_usua
 
 
 def _tiene_calculo_persistido(db: Session, id_solicitud: int) -> bool:
-    """TRUE si la solicitud tiene al menos una ejecucion OPERATIVA del motor."""
+    """TRUE si la solicitud tiene al menos un plan_asignacion confirmado
+    vigente (v2.85). Sustituye al antiguo rida.ejecucion_calculo."""
     fila = _row(db, """
-        SELECT 1 AS ok FROM rida.ejecucion_calculo
-        WHERE id_solicitud = :id_solicitud AND modo = 'operativo'
+        SELECT 1 AS ok FROM rida.plan_asignacion
+        WHERE id_solicitud = :id_solicitud AND modo = 'confirmado' AND estado = 'vigente'
         LIMIT 1
     """, {"id_solicitud": id_solicitud})
     return fila is not None

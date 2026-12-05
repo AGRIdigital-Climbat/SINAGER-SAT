@@ -86,25 +86,36 @@ class EvaluacionCreate(BaseModel):
 #  Acciones de paso
 # ============================================================================
 
-class MotorCalculoRequest(BaseModel):
-    forzar: bool = Field(
-        False, description="true = recalcular tambien sobre filas fuente='manual'")
-
 class KitDetalleCreate(BaseModel):
     id_articulo: int
-    cantidad_por_persona: float = Field(..., ge=0)
+    cantidad_base: float = Field(..., ge=0,
+        description="Cantidad del artículo. Se aplica 1x si unidad_base=POR_FAMILIA "
+                    "o x personas_elegibles si POR_PERSONA.")
+    unidad_base: Literal['POR_FAMILIA', 'POR_PERSONA'] = Field('POR_FAMILIA',
+        description="POR_FAMILIA (default): 1 x familia. POR_PERSONA: x integrantes "
+                    "elegibles (segun condicion).")
     unidad: str | None = None
-    condicion: str = Field('TODOS')
+    condicion: Literal['TODOS','GESTANTE','LACTANTE','NNA_0_5','NNA_6_12',
+                       'ADULTO_MAYOR','DISCAPACIDAD','SEXO_F','SEXO_M'] = 'TODOS'
+
 
 class KitCreate(BaseModel):
     codigo: str
     nombre: str
     id_categoria_ayuda: int | None = None
-    objetivo: Literal['POR_PERSONA', 'POR_FAMILIA'] = 'POR_PERSONA'
+    objetivo: Literal['POR_PERSONA', 'POR_FAMILIA'] = 'POR_FAMILIA'
     version: int = 1
     base_normativa: str | None = None
     activo: bool = True
+    alcance: Literal['MUNICIPAL','DEPARTAMENTAL','ZONA','NACIONAL'] = 'NACIONAL'
+    id_municipio: int | None = None
+    id_departamento: int | None = None
+    id_zona: int | None = None
+    id_tipo_evento: int | None = None
+    prioridad_resolucion: int = Field(100, ge=1, le=999,
+        description="Desempate si hay varios kits aplicables (menor gana primero)")
     detalles: list[KitDetalleCreate] = []
+
 
 class KitUpdate(BaseModel):
     nombre: str | None = None
@@ -113,22 +124,83 @@ class KitUpdate(BaseModel):
     version: int | None = None
     base_normativa: str | None = None
     activo: bool | None = None
+    alcance: Literal['MUNICIPAL','DEPARTAMENTAL','ZONA','NACIONAL'] | None = None
+    id_municipio: int | None = None
+    id_departamento: int | None = None
+    id_zona: int | None = None
+    id_tipo_evento: int | None = None
+    prioridad_resolucion: int | None = Field(None, ge=1, le=999)
     detalles: list[KitDetalleCreate] | None = None
+
 
 class AsignacionRequest(BaseModel):
     solo_pendientes: bool = True
     id_municipio: int | None = None
+    id_departamento: int | None = None
     id_edan_localidad: int | None = None
     prioridad_max: int | None = Field(None, ge=1, le=3)
     id_categoria_ayuda: int | None = None
+    nivel_almacen: Literal['MUNICIPAL','DEPARTAMENTAL','NACIONAL'] | None = None
+    con_desglose_personas: bool = False
+    incluir_familias: bool = True
+    limit_familias: int = Field(20, ge=1, le=500)
+    limit_articulos: int = Field(50, ge=1, le=500)
+    todos: bool = False
     persistir: bool = False
 
 
+class CalcularNecesidadesRequest(BaseModel):
+    """Body para POST /kits/calcular-necesidades."""
+    id_evento_rida: int | None = Field(None,
+        description="Evento RIDA (obligatorio si no se pasa id_solicitud)")
+    id_solicitud: int | None = Field(None,
+        description="Expediente; resuelve el id_evento_rida y scope")
+    id_municipio: int | None = None
+    id_departamento: int | None = None
+    id_edan_localidad: int | None = None
+    id_categoria_ayuda: int | None = None
+    id_kit_forzado: int | None = None
+    resolucion_kit: Literal['AUTOMATICA','EXPLICITO'] = 'AUTOMATICA'
+    prioridad_por_defecto: int = Field(2, ge=1, le=3)
+    con_desglose_personas: bool = False
+    incluir_familias: bool = True
+    limit_familias: int = Field(20, ge=1, le=500)
+    limit_articulos: int = Field(50, ge=1, le=500)
+    todos: bool = False
+    persistir_en_necesidad: bool = False
+    forzar_manual: bool = Field(False,
+        description="true = sobreescribir tambien filas fuente='manual' al persistir")
 
-class ArticuloUpdate(BaseModel):
-    cantidad: float | None = None
-    aprobado: bool | None = None
-    observaciones: str | None = None
+
+class ReporteQuery(BaseModel):
+    """Query params de reportes (solo lectura)."""
+    municipio: int | None = None
+    departamento: int | None = None
+    id_edan_localidad: int | None = None
+    id_categoria_ayuda: int | None = None
+    prioridad: int | None = Field(None, ge=1, le=3)
+    nivel_almacen: Literal['MUNICIPAL','DEPARTAMENTAL','NACIONAL'] | None = None
+    con_desglose_personas: bool = False
+    incluir_familias: bool = True
+    limit_familias: int = Field(20, ge=1, le=500)
+    limit_articulos: int = Field(50, ge=1, le=500)
+    todos: bool = False
+
+
+class ZonaGeograficaCreate(BaseModel):
+    codigo: str
+    nombre: str
+    descripcion: str | None = None
+    altitud_media_m: int | None = Field(None, ge=0)
+    activo: bool = True
+    id_municipios: list[int] = []
+
+
+class ZonaGeograficaUpdate(BaseModel):
+    nombre: str | None = None
+    descripcion: str | None = None
+    altitud_media_m: int | None = Field(None, ge=0)
+    activo: bool | None = None
 
 
 class OrdenDespachoItem(BaseModel):

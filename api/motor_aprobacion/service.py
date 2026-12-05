@@ -70,10 +70,18 @@ def gate_estado(db, id_solicitud: int, sol: dict, gate_code: str | None) -> tupl
 
     if gate_code == "calculo_operativo":
         if not _existe(db, """
-            SELECT 1 FROM rida.ejecucion_calculo
-            WHERE id_solicitud = :id AND modo = 'operativo'
+            SELECT 1 FROM rida.plan_asignacion
+            WHERE id_solicitud = :id AND modo = 'confirmado' AND estado = 'vigente'
         """, {"id": id_solicitud}):
-            return False, "Falta cálculo operativo persistido"
+            return False, "Falta plan de asignación confirmado"
+        return True, None
+
+    if gate_code == "plan_asignacion_vigente":
+        if not _existe(db, """
+            SELECT 1 FROM rida.plan_asignacion
+            WHERE id_solicitud = :id AND modo = 'confirmado' AND estado = 'vigente'
+        """, {"id": id_solicitud}):
+            return False, "Falta plan de asignación vigente (POST /expedientes/{id}/asignacion/confirmar)"
         return True, None
 
     if gate_code == "necesidades_persistidas":
