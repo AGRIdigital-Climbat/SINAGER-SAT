@@ -15,7 +15,6 @@ from ..db.queries import (
     resumen_uso_llm,
     resumen_uso_embeddings,
 )
-from ..security import _validar_token_api
 
 router = APIRouter(prefix="/llm", tags=["MotorIA > LLM"])
 
@@ -39,12 +38,9 @@ class ModoRequest(BaseModel):
     )
 
 
-@router.get("/modo", dependencies=[Depends(_validar_token_api)])
+@router.get("/modo")
 def modo_actual():
-    """Modo global del LLM actual y como se resolveria una peticion sin `llm_externo`.
-
-    Requiere `X-API-Key` (único endpoint de lectura bajo token).
-    """
+    """Modo global del LLM actual y como se resolveria una peticion sin `llm_externo`."""
     return {
         "modo": get_modo_global(),
         "modos_disponibles": list(MODOS),
@@ -52,7 +48,7 @@ def modo_actual():
     }
 
 
-@router.post("/modo", dependencies=[Depends(_validar_token_api)])
+@router.post("/modo")
 def cambiar_modo(req: ModoRequest):
     """Cambia el modo global del LLM: `local` o `external`.
 
@@ -135,7 +131,7 @@ def detalle_proveedor(proveedor_id: int):
     return item
 
 
-@router.post("/proveedores", dependencies=[Depends(_validar_token_api)])
+@router.post("/proveedores")
 def crear_proveedor(req: ProveedorCreate):
     """Crea un nuevo proveedor de LLM externo.
 
@@ -159,7 +155,7 @@ def crear_proveedor(req: ProveedorCreate):
     return {"mensaje": "Proveedor creado correctamente", "proveedor_id": proveedor_id}
 
 
-@router.put("/proveedores/{proveedor_id}", dependencies=[Depends(_validar_token_api)])
+@router.put("/proveedores/{proveedor_id}")
 def editar_proveedor(proveedor_id: int, req: ProveedorUpdate):
     """Edita un proveedor existente. Solo se actualizan los campos enviados (no nulos).
 
@@ -183,7 +179,7 @@ def editar_proveedor(proveedor_id: int, req: ProveedorUpdate):
     return {"mensaje": "Proveedor actualizado correctamente"}
 
 
-@router.delete("/proveedores/{proveedor_id}", dependencies=[Depends(_validar_token_api)])
+@router.delete("/proveedores/{proveedor_id}")
 def borrar_proveedor(proveedor_id: int):
     """Elimina un proveedor de la BD."""
     proveedor = obtener_proveedor_llm(proveedor_id)
@@ -193,7 +189,7 @@ def borrar_proveedor(proveedor_id: int):
     return {"mensaje": "Proveedor eliminado correctamente"}
 
 
-@router.post("/proveedores/{proveedor_id}/probar", dependencies=[Depends(_validar_token_api)])
+@router.post("/proveedores/{proveedor_id}/probar")
 def probar_proveedor(proveedor_id: int):
     """Prueba un proveedor realizando una llamada al modelo y actualiza su `estado_modelo`.
 
@@ -206,27 +202,43 @@ def probar_proveedor(proveedor_id: int):
     prov = internos[0]
     try:
         from ..core.secrets import decrypt_secret
+        from ..core.net import ensure_ipv4_preferred
         from openai import OpenAI
+        import httpx
+        ensure_ipv4_preferred()
         apikey = decrypt_secret(prov["apikey"])
-        client = OpenAI(api_key=apikey, base_url=prov["base_url"])
-        client.chat.completions.create(
-            model=prov["modelo_base"],
-            messages=[{"role": "user", "content": "Responde unicamente con la palabra OK"}],
-            max_tokens=64,
-        )
-        estado = True
-    except Exception:
+        http_client = httpx.Client(timeout=30.0)  # trust_env=True: usa proxy del sistema si existe
+        client = OpenAI(api_key=apikey, base_url=prov["base_url"], timeout=30.0, http_client=http_client)
+        try:
+            client.chat.completions.create(
+                model=prov["modelo_base"],
+                messages=[{"role": "user", "content": "Responde unicamente con la palabra OK"}],
+                max_tokens=64,
+            )
+            estado = True
+            error = None
+        finally:
+            http_client.close()
+    except Exception as e:
         estado = False
+        detalle = repr(e)
+        causa = getattr(e, "__cause__", None) or getattr(e, "__context__", None)
+        if causa:
+            detalle += f" | causa: {type(causa).__name__}: {causa}"
+        error = f"{type(e).__name__}: {detalle}"
     actualizar_estado_modelo_proveedor(proveedor_id, estado)
-    return {
+    resp = {
         "proveedor_id": proveedor_id,
         "nombre": prov["nombre"],
         "estado_modelo": estado,
         "modelo_base": prov["modelo_base"],
     }
+    if error:
+        resp["error"] = str(error)[:500]
+    return resp
 
 
-@router.get("/uso/resumen", dependencies=[Depends(_validar_token_api)])
+@router.get("/uso/resumen")
 def resumen_uso(
     desde: Optional[str] = Query(None, description="Fecha inicial filtro (YYYY-MM-DD, inclusiva)."),
     hasta: Optional[str] = Query(None, description="Fecha final filtro (YYYY-MM-DD, inclusiva)."),

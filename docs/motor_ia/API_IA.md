@@ -92,9 +92,9 @@ BASE=http://127.0.0.1:8000/api/v2/motor-ia
 | Método | Ruta | Auth | Descripción |
 |---|---|---|---|
 | GET | `/tipos-documento` | No | Lista catálogo completo de tipos de norma. |
-| POST | `/tipos-documento` | `X-API-Key` | Crea un tipo. |
-| PUT | `/tipos-documento/{tipo_id}` | `X-API-Key` | Edita un tipo. |
-| DELETE | `/tipos-documento/{tipo_id}` | `X-API-Key` | Elimina un tipo. |
+| POST | `/tipos-documento` | JWT admin/superadmin | Crea un tipo. |
+| PUT | `/tipos-documento/{tipo_id}` | JWT admin/superadmin | Edita un tipo. |
+| DELETE | `/tipos-documento/{tipo_id}` | JWT admin/superadmin | Elimina un tipo. |
 
 Ejemplo:
 
@@ -120,13 +120,13 @@ Respuesta tipo catálogo:
 | Método | Ruta | Auth | Descripción |
 |---|---|---|---|
 | GET | `/documentos` | No | Lista documentos con `limit`, `skip`, `todos` y filtros. |
-| POST | `/documentos` | `X-API-Key` | Sube un PDF, lo chunkea, lo indexa y lo verifica. |
+| POST | `/documentos` | JWT admin/superadmin | Sube un PDF, lo chunkea, lo indexa y lo verifica. |
 | GET | `/documentos/{documento_id}` | No | Detalle de documento. |
-| PUT | `/documentos/{documento_id}` | `X-API-Key` | Actualiza título, tipo y fecha. |
-| DELETE | `/documentos/{documento_id}` | `X-API-Key` | Elimina documento y archivo físico. |
+| PUT | `/documentos/{documento_id}` | JWT admin/superadmin | Actualiza título, tipo y fecha. |
+| DELETE | `/documentos/{documento_id}` | JWT admin/superadmin | Elimina documento y archivo físico. |
 | GET | `/documentos/{documento_id}/descargar` | No | Descarga o previsualiza PDF. |
 | GET | `/documentos/{documento_id}/chunks` | No | Lista chunks con paginación. |
-| POST | `/documentos/{documento_id}/verificar` | `X-API-Key` | Verificación de calidad por documento. |
+| POST | `/documentos/{documento_id}/verificar` | JWT admin/superadmin | Verificación de calidad por documento. |
 
 Parámetros de listado:
 
@@ -205,10 +205,10 @@ Respuesta:
 | Método | Ruta | Auth | Descripción |
 |---|---|---|---|
 | GET | `/grupos` | No | Lista grupos con paginación. |
-| POST | `/grupos` | `X-API-Key` | Crea grupo. |
+| POST | `/grupos` | JWT admin/superadmin | Crea grupo. |
 | GET | `/grupos/{grupo_id}` | No | Detalle de grupo. |
-| PUT | `/grupos/{grupo_id}` | `X-API-Key` | Edita grupo. |
-| DELETE | `/grupos/{grupo_id}` | `X-API-Key` | Elimina grupo. |
+| PUT | `/grupos/{grupo_id}` | JWT admin/superadmin | Edita grupo. |
+| DELETE | `/grupos/{grupo_id}` | JWT admin/superadmin | Elimina grupo. |
 | GET | `/grupos/{grupo_id}/documentos` | No | IDs de documentos del grupo. |
 
 Ejemplo:
@@ -221,21 +221,20 @@ curl "$BASE/grupos?limit=10&todos=false&q=normas" | jq
 
 | Método | Ruta | Auth | Descripción |
 |---|---|---|---|
-| GET | `/llm/modo` | `X-API-Key` | Consulta el modo global del LLM. |
-| POST | `/llm/modo` | `X-API-Key` | Cambia modo global: `local` o `external`. |
+| GET | `/llm/modo` | No | Consulta el modo global del LLM. |
+| POST | `/llm/modo` | No | Cambia modo global: `local` o `external`. |
 | GET | `/llm/proveedores` | No | Lista proveedores con claves enmascaradas. |
-| POST | `/llm/proveedores` | `X-API-Key` | Crea proveedor; cifra `apikey`. |
+| POST | `/llm/proveedores` | No | Crea proveedor; cifra `apikey`. |
 | GET | `/llm/proveedores/{proveedor_id}` | No | Detalle de proveedor. |
-| PUT | `/llm/proveedores/{proveedor_id}` | `X-API-Key` | Edita proveedor. |
-| DELETE | `/llm/proveedores/{proveedor_id}` | `X-API-Key` | Elimina proveedor. |
-| POST | `/llm/proveedores/{proveedor_id}/probar` | `X-API-Key` | Prueba proveedor y actualiza `estado_modelo`. |
-| GET | `/llm/uso/resumen` | `X-API-Key` | Resumen de consumo: LLM + embeddings. |
+| PUT | `/llm/proveedores/{proveedor_id}` | No | Edita proveedor. |
+| DELETE | `/llm/proveedores/{proveedor_id}` | No | Elimina proveedor. |
+| POST | `/llm/proveedores/{proveedor_id}/probar` | No | Prueba proveedor y actualiza `estado_modelo`. |
+| GET | `/llm/uso/resumen` | No | Resumen de consumo: LLM + embeddings. |
 
 Crear un proveedor externo:
 
 ```bash
 curl -X POST "$BASE/llm/proveedores" \
-  -H "X-API-Key: $API_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "nombre": "Google",
@@ -296,8 +295,8 @@ Con documentos pero sin proveedor LLM habilitado, la generación puede fallar.
 
 | Método | Ruta | Auth | Descripción |
 |---|---|---|---|
-| POST | `/documentos/{documento_id}/verificar` | `X-API-Key` | Calidad retrieval por documento. |
-| POST | `/verificacion/general` | `X-API-Key` | Evaluación global del sistema. |
+| POST | `/documentos/{documento_id}/verificar` | JWT admin/superadmin | Calidad retrieval por documento. |
+| POST | `/verificacion/general` | JWT admin/superadmin | Evaluación global del sistema. |
 
 Ejemplo:
 
@@ -406,15 +405,13 @@ Pero esa opción duplica el modelo por worker y no es recomendable para más de 
 Endpoint:
 
 ```bash
-curl -H "X-API-Key: $API_AUTH_TOKEN" \
-  "http://127.0.0.1:8000/api/v2/motor-ia/llm/uso/resumen"
+curl "http://127.0.0.1:8000/api/v2/motor-ia/llm/uso/resumen"
 ```
 
 Filtro opcional:
 
 ```bash
-curl -H "X-API-Key: $API_AUTH_TOKEN" \
-  "http://127.0.0.1:8000/api/v2/motor-ia/llm/uso/resumen?desde=2026-11-01&hasta=2026-11-30"
+curl "http://127.0.0.1:8000/api/v2/motor-ia/llm/uso/resumen?desde=2026-11-01&hasta=2026-11-30"
 ```
 
 El resumen incluye:
@@ -460,8 +457,8 @@ curl -s "$BASE/grupos" | jq '.total'
 curl -s "$BASE/llm/proveedores" | jq '.total'
 curl -s -o /dev/null -w 'docs %{http_code}\n' "$BASE/documentos?limit=1"
 curl -s -o /dev/null -w 'busqueda %{http_code}\n' "$BASE/busqueda?q=prueba"
-curl -s -o /dev/null -w 'modo sin token %{http_code}\n' "$BASE/llm/modo"
-curl -s -o /dev/null -w 'modo con token %{http_code}\n' -H "X-API-Key: $API_AUTH_TOKEN" "$BASE/llm/modo"
+curl -s -o /dev/null -w 'modo %{http_code}\n' "$BASE/llm/modo"
+curl -s -o /dev/null -w 'uso resumen %{http_code}\n' "$BASE/llm/uso/resumen"
 ```
 
 Resultado esperado hoy:
@@ -472,8 +469,8 @@ Resultado esperado hoy:
 - `/grupos`: 200 con `total=0`.
 - `/llm/proveedores`: 200 con `total=0`.
 - `/busqueda`: 200.
-- `/llm/modo` sin token: 401.
-- `/llm/modo` con token: 200.
+- `/llm/modo`: 200.
+- `/llm/uso/resumen`: 200.
 
 ## Próximos pasos operativos
 

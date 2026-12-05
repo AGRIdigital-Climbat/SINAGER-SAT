@@ -11,7 +11,7 @@ from ..db.queries import (
     eliminar_tipo_documento,
     contar_documentos_por_tipo,
 )
-from ..security import _validar_token_api
+from ..security import require_admin_motoria
 
 router = APIRouter(prefix="/tipos-documento", tags=["MotorIA > Tipos de documento"])
 
@@ -37,7 +37,7 @@ def tipos(todos: bool = Query(False, description="true = incluye tipos desactiva
     return SuccessResponse(message="Tipos listados", data=tipos_documento, total=len(tipos_documento))
 
 
-@router.post("", dependencies=[Depends(_validar_token_api)])
+@router.post("", dependencies=[Depends(require_admin_motoria)])
 def crear_tipo(req: TipoCreate):
     """Crea un nuevo tipo de norma."""
     if not req.nombre.strip():
@@ -46,7 +46,7 @@ def crear_tipo(req: TipoCreate):
     return {"mensaje": "Tipo creado correctamente", "tipo_id": tipo_id}
 
 
-@router.put("/{tipo_id}", dependencies=[Depends(_validar_token_api)])
+@router.put("/{tipo_id}", dependencies=[Depends(require_admin_motoria)])
 def editar_tipo(tipo_id: int, req: TipoUpdate):
     """Edita nombre, prioridad o estado activo de un tipo."""
     tipo = obtener_tipo_documento(tipo_id)
@@ -64,7 +64,7 @@ def editar_tipo(tipo_id: int, req: TipoUpdate):
     return {"mensaje": "Tipo actualizado correctamente"}
 
 
-@router.delete("/{tipo_id}", dependencies=[Depends(_validar_token_api)])
+@router.delete("/{tipo_id}", dependencies=[Depends(require_admin_motoria)])
 def borrar_tipo(tipo_id: int):
     """Elimina un tipo; si tiene documentos asociados se desactiva en su lugar."""
     tipo = obtener_tipo_documento(tipo_id)

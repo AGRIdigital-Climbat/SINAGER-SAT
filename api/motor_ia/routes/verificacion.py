@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from ..core.verificacion import verificar_sistema
-from ..security import _validar_token_api
+from ..security import require_admin_motoria
 
 router = APIRouter(prefix="/verificacion", tags=["MotorIA > Verificación"])
 
@@ -12,7 +12,7 @@ class EvalRequest(BaseModel):
     num_respuestas: int = Field(4, ge=0, le=10, description="Cuantas respuestas reales generar si probar_respuestas=true.")
 
 
-@router.post("/general", dependencies=[Depends(_validar_token_api)])
+@router.post("/general", dependencies=[Depends(require_admin_motoria)])
 def evaluar_general(req: EvalRequest):
     """Evaluacion general de la calidad de la busqueda en toda la plataforma.
 

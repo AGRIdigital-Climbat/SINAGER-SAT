@@ -7,6 +7,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from ..config import ENV_FILE
+from .net import ensure_ipv4_preferred
 
 _BASE_DIR = Path(__file__).resolve().parents[3]
 load_dotenv(ENV_FILE)
@@ -405,6 +406,7 @@ def _max_tokens_api(max_tokens, razonamiento_tokens):
     return max_tokens + min(max(0, int(razonamiento_tokens or 0)), RAZONAMIENTO_MAX)
 
 
+
 def _llamar_externo(client, modelo, messages, max_tokens, stream=False, razonamiento_tokens=0, timeout=30):
     """Llama a una API OpenAI-compatible.
 
@@ -412,13 +414,14 @@ def _llamar_externo(client, modelo, messages, max_tokens, stream=False, razonami
     razonan, se amplia el tope interno con un margen calibrado por uso real, de
     modo que el razonamiento no recorte la respuesta visible. Se pide
     `reasoning_effort: "low"` a todos los proveedores que lo acepten (el
-    resultado se cac de memoria para no reenviar el parametro a los que lo
+    resultado se cachea en memoria para no reenviar el parametro a los que lo
     rechazan con 400).
 
     Se añade `timeout` (segundos) para evitar que un proveedor lento/cuélgue
     bloquee la petición completa. Si se excede, se lanza excepción que el
     bucle de proveedores capturará para probar el siguiente.
     """
+    ensure_ipv4_preferred()
     api_max = _max_tokens_api(max_tokens, razonamiento_tokens)
     kwargs = dict(
         model=modelo,

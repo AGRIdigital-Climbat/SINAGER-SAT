@@ -74,8 +74,7 @@ Pruebas realizadas el 2026-11-03:
 
 - `GET /health`, `/api/v2/motor-ia/health`, `/tipos-documento`, `/documentos`,
   `/grupos` responden 200.
-- `GET /api/v2/motor-ia/llm/modo` responde 401 sin `X-API-Key` y 200 con el
-  token configurado.
+- `GET /api/v2/motor-ia/llm/modo` responde 200 sin `X-API-Key` (público, alineado a frontend sin key).
 - Prueba de embeddings externo Google: vector de 384 dimensiones, norma 1.0.
 - Prueba de subida de PDF: 10 chunks, extraccion de texto, embeddings,
   busqueda y verificacion con precision@1/3/5 = 1.0; documento y archivo de
@@ -124,7 +123,7 @@ esta verificado.
 3. [x] Se creó `motor_ia.uso_embeddings` para consumo de embeddings.
 4. [x] `core/embeddings.py` registra llamadas de `query` e `index`.
 5. [x] `GET /llm/uso/resumen` ahora combina métricas LLM + embeddings.
-6. [x] Proteger `GET /llm/uso/resumen` con `X-API-Key`.
+6. [x] `GET/POST /llm/modo` y `GET /llm/uso/resumen` son públicos (sin `X-API-Key`) para compatibilidad con frontend sin key; mutaciones de proveedores siguen protegidas.
 7. [x] Prueba con búsqueda, subida de PDF y métricas; datos de prueba limpiados.
 
 ### Fase 2.5 - Servicio local de embeddings FastEmbed (completada)

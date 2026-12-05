@@ -9,7 +9,7 @@ no modifica tablas de `edan`, `public`, `rea`, `repositorio`, `rida`, `shared`,
 - Documentos PDF: `uploads/motor_ia/`
 - Embeddings actuales: servicio local `motoria-embeddings` con FastEmbed ONNX y `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384 dimensiones)
 - LLM: proveedor externo OpenAI-compatible (Groq por defecto)
-- Autenticacion de escritura/administracion: `X-API-Key: <API_AUTH_TOKEN>`
+- Autenticacion de escritura/administracion: JWT Bearer (`admin`/`superadmin`) en endpoints protegidos; LLM/proveedores públicos temporalmente
 
 Documentacion operativa de endpoints disponibles, uso del token y configuracion
 de embeddings: `API_IA.md`.
@@ -22,24 +22,23 @@ de embeddings: `API_IA.md`.
 | POST | `/chat` | No | Respuesta RAG con streaming |
 | GET/POST | `/busqueda` | No | Busqueda hibrida de fragmentos |
 | GET | `/documentos` | No | Lista documentos paginada: `limit`, `skip`, `todos`, filtros |
-| POST | `/documentos` | `X-API-Key` | Sube e indexa un PDF |
+| POST | `/documentos` | JWT admin/superadmin | Sube e indexa un PDF |
 | GET | `/documentos/{id}` | No | Detalle del documento |
-| PUT | `/documentos/{id}` | `X-API-Key` | Actualiza metadatos |
-| DELETE | `/documentos/{id}` | `X-API-Key` | Elimina documento |
+| PUT | `/documentos/{id}` | JWT admin/superadmin | Actualiza metadatos |
+| DELETE | `/documentos/{id}` | JWT admin/superadmin | Elimina documento |
 | GET | `/documentos/{id}/descargar` | No | Descarga PDF |
 | GET | `/documentos/{id}/chunks` | No | Lista chunks paginada: `limit`, `skip`, `todos`, `q` |
-| POST | `/documentos/{id}/verificar` | `X-API-Key` | Precision@1/3/5 |
-| GET/POST | `/tipos-documento` | GET publico / POST `X-API-Key` | Catalogo de tipos (completo, sin paginar) |
-| PUT/DELETE | `/tipos-documento/{id}` | `X-API-Key` | Edita/elimina tipos |
-| GET/POST | `/grupos` | GET publico / POST `X-API-Key` | Lista grupos paginada: `limit`, `skip`, `todos`, `q` |
-| PUT/DELETE | `/grupos/{id}` | `X-API-Key` | Edita/elimina grupos |
+| POST | `/documentos/{id}/verificar` | JWT admin/superadmin | Precision@1/3/5 |
+| GET/POST | `/tipos-documento` | GET publico / POST JWT admin/superadmin | Catalogo de tipos (completo, sin paginar) |
+| PUT/DELETE | `/tipos-documento/{id}` | JWT admin/superadmin | Edita/elimina tipos |
+| GET/POST | `/grupos` | GET publico / POST JWT admin/superadmin | Lista grupos paginada: `limit`, `skip`, `todos`, `q` |
+| PUT/DELETE | `/grupos/{id}` | JWT admin/superadmin | Edita/elimina grupos |
 | GET | `/grupos/{id}/documentos` | No | Documentos del grupo |
-| GET/POST | `/llm/modo` | `X-API-Key` | Consulta/cambia modo global |
-| GET/POST | `/llm/proveedores` | GET publico / POST `X-API-Key` | Lista/registra proveedores paginados: `limit`, `skip`, `todos`, `q` |
-| PUT/DELETE | `/llm/proveedores/{id}` | `X-API-Key` | Edita/elimina proveedor |
-| POST | `/llm/proveedores/{id}/probar` | `X-API-Key` | Prueba proveedor |
-| GET | `/llm/uso/resumen` | `X-API-Key` | Resumen de consumo: LLM + embeddings. |
-| POST | `/verificacion/general` | `X-API-Key` | Evaluacion global |
+| GET/POST | `/llm/modo` | No | Consulta/cambia modo global |
+| GET/POST/PUT/DELETE | `/llm/proveedores` | No | Lista/registra/edita/elimina proveedores paginados: `limit`, `skip`, `todos`, `q` |
+| POST | `/llm/proveedores/{id}/probar` | No | Prueba proveedor |
+| GET | `/llm/uso/resumen` | No | Resumen de consumo: LLM + embeddings. |
+| POST | `/verificacion/general` | JWT admin/superadmin | Evaluacion global |
 | POST | `/voz` | No | Transcripcion + busqueda |
 
 ## Puesta en marcha
@@ -88,7 +87,7 @@ de embeddings: `API_IA.md`.
 
    ```bash
    curl http://127.0.0.1:8000/api/v2/motor-ia/health
-   curl -H "X-API-Key: $API_AUTH_TOKEN" http://127.0.0.1:8000/api/v2/motor-ia/llm/modo
+   curl http://127.0.0.1:8000/api/v2/motor-ia/llm/modo
    ```
 
 ## LLM externo
@@ -104,7 +103,7 @@ automaticamente el modelo indicado en `WHISPER_MODEL` (por defecto `tiny`):
 
   ```bash
   curl -X POST http://127.0.0.1:8000/api/v2/motor-ia/llm/proveedores \
-    -H "X-API-Key: $API_AUTH_TOKEN" \
+    -H "Authorization: Bearer $TOKEN" \
     -H "Content-Type: application/json" \
     -d '{"nombre":"Groq","base_url":"https://api.groq.com/openai/v1","modelo_base":"openai/gpt-oss-20b","apikey":"..."}'
   ```
@@ -159,4 +158,4 @@ porque los espacios vectoriales no son compatibles.
 - Embeddings Google externo: vector de 384 dimensiones, norma 1.0, sin carga de
   modelo en los 4 workers.
 - Endpoints existentes de `/api/v2/shared/*` siguen respondiendo 200.
-- `X-API-Key` devuelve 401 sin token y 200 con token en rutas administrativas.
+- Rutas administrativas MotorIA (docs/tipos/grupos/verificacion) exigen JWT `admin`/`superadmin` (401 sin sesión, 403 rol no autorizado).

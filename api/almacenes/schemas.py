@@ -60,6 +60,7 @@ class AlmacenSolicitudCreate(BaseModel):
     id_solicitud: Optional[int] = None
     tipo: Literal["DESPACHO", "MERMA", "VENCIMIENTO", "OTRO"] = "DESPACHO"
     motivo: str
+    fecha_solicitud: Optional[datetime] = None
     id_municipio: Optional[int] = None
     id_departamento: Optional[int] = None
     observaciones: Optional[str] = None
@@ -76,18 +77,45 @@ class AlmacenSolicitudRechazar(BaseModel):
 
 
 # === NEA ===
+class DonanteEntrada(BaseModel):
+    id_proveedor: Optional[int] = None
+    nombre: Optional[str] = Field(None, max_length=200)
+    tipo_donante: Optional[Literal[
+        "INSTITUCION", "ONG", "GOBIERNO", "EMPRESA", "OTRO",
+        "ORGANISMO_INTERNACIONAL", "INSTITUCION_PUBLICA", "INSTITUCION_PRIVADA", "PERSONA"
+    ]] = None
+    sigla: Optional[str] = Field(None, max_length=50)
+    nit: Optional[str] = Field(None, max_length=30)
+    rubro: Optional[str] = Field(None, max_length=100)
+    representante: Optional[str] = Field(None, max_length=150)
+    telefono: Optional[str] = Field(None, max_length=20)
+    email: Optional[str] = Field(None, max_length=150)
+    direccion: Optional[str] = Field(None, max_length=250)
+    pais: Optional[str] = Field(None, max_length=80)
+    contacto: Optional[str] = Field(None, max_length=150)
+    observaciones: Optional[str] = None
+
+
 class NEADetalleCreate(BaseModel):
     id_articulo: int
     cantidad: float = Field(gt=0)
+    unidad_de_medida: Optional[str] = Field(None, max_length=20, description="Debe coincidir con la unidad del artículo")
     lote: Optional[str] = None
     fecha_vencimiento: Optional[date] = None
     valor_unitario_bs: Optional[float] = 0
     valor_total_bs: Optional[float] = 0
+    peso_unitario_kg: Optional[float] = Field(None, ge=0)
+    volumen_unitario_m3: Optional[float] = Field(None, ge=0)
+    observaciones: Optional[str] = None
 
 
 class NEACreate(BaseModel):
-    tipo: Literal["CARGA_INICIAL", "DONACION", "COMPRA", "DEVOLUCION", "AJUSTE", "OTRO"]
-    proveedor_donante: Optional[str] = None
+    tipo: Literal["CARGA_INICIAL", "DONACION", "COMPRA", "DEVOLUCION", "AJUSTE", "OTRO", "TRANSFERENCIA"]
+    id_proveedor: Optional[int] = Field(None, description="Entidad/donante registrado en rida.proveedor")
+    donante: Optional[DonanteEntrada] = Field(None, description="Datos de donante; si no existe id_proveedor se puede crear/buscar por nombre")
+    proveedor_donante: Optional[str] = Field(None, description="Compatibilidad: nombre del donante")
+    id_evento_rida: Optional[int] = Field(None, description="Evento RIDA asociado (recomendado/obligatorio para DONACION)")
+    id_solicitud: Optional[int] = Field(None, description="Solicitud RIDA asociada")
     id_documento_soporte: Optional[int] = None
     fecha_entrada: date
     hora_entrada: Optional[str] = None

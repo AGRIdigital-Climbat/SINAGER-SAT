@@ -26,6 +26,11 @@ Consecuencia: `estado_rida`, `dias_en_estado`, `id_usuario_asignado` y
 `fecha_ultimo_cambio_estado` **no se almacenan**: se derivan del motor en cada
 lectura (igual que `estado_global` en `APROBACIONES_RIDA.md` §4).
 
+### Nota de alineación (2026-12-05)
+- **Fuente de verdad del motor:** `rida.workflow_definicion.codigo='AYUDA_HUMANITARIA'` + `rida.workflow_nivel` (ejecutado por `api/motor_aprobacion/service.py`). La cadena real vigente es de 7 niveles: `evaluacion(3,9,nacional,gate checklist_instancia_1) → determinacion(3,9,nacional,gate calculo_operativo) → autorizacion(3,9,nacional) → almacen(14,3,9,departamental,gate orden_despacho) → despacho(14,9,departamental,gate despacho_registrado) → entrega(6,3,9,departamental,gate acta_recepcion) → cierre(3,9,nacional)`.
+- **Prerequisito real:** solicitud en `ENVIADA` + checklist instancia 1 completo; `POST /expedientes/{id}/iniciar` inicia el motor. No existe paso previo "VALIDADA por revisión" en este flujo (v2.60.0).
+- **Manual operativo por rol:** ver `ManualAyudaHumanitaria.md`.
+
 ### Decisiones v1.2 (implementación cerrada, migración v2.55.0)
 
 3. **La orden de despacho (paso 7) y el acta (paso 8) REUTILIZAN `rida.entrega`.**

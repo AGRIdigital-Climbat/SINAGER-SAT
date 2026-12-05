@@ -39,7 +39,9 @@ def _rows(db: Session, query: str, params: dict) -> list:
 
 
 # ============================================================================
-#  Constantes del motor (regla 4: roles + alcance por nivel)
+#  Constantes del motor (FUENTE DE VERDAD: rida.workflow_nivel / workflow_definicion
+#  codigo='AYUDA_HUMANITARIA', ejecutado por api.motor_aprobacion.service).
+#  Alineado a Ley 602/2014 y DS 2342/2015 (SISRADE/COE, respuesta y rehabilitación).
 # ============================================================================
 
 NIVELES_AYUDA = ["evaluacion", "determinacion", "autorizacion",
@@ -49,23 +51,23 @@ ETIQUETA_NIVEL = {
     "evaluacion": "Evaluación Nacional",
     "determinacion": "Determinación de artículos",
     "autorizacion": "Autorización",
-    "almacen": "Almacén",
+    "almacen": "Almacén / preparación de orden",
     "despacho": "Despacho",
     "entrega": "Entrega / acta de recepción",
     "cierre": "Cierre",
 }
 
-ROLES_NIVEL = {
+# Referencia documental (NO fuente de verdad). La fuente de verdad es workflow_nivel en BD.
+ROLES_NIVEL_REF = {
     "evaluacion": (3, 9),
     "determinacion": (3, 9),
     "autorizacion": (3, 9),
-    "almacen": (3, 9, 14),
-    "despacho": (3, 9, 14),
-    "entrega": (3, 9),
+    "almacen": (14, 3, 9),
+    "despacho": (14, 9),
+    "entrega": (6, 3, 9),
     "cierre": (3, 9),
 }
-
-ALCANCE_NIVEL = {
+ALCANCE_NIVEL_REF = {
     "evaluacion": "nacional",
     "determinacion": "nacional",
     "autorizacion": "nacional",
@@ -74,11 +76,7 @@ ALCANCE_NIVEL = {
     "entrega": "departamento",
     "cierre": "nacional",
 }
-
-# Regla 3: badge que deriva el primer nivel NO aprobado de la cadena.
-# 'cierre' pendiente (todo lo demas aprobado) sigue mostrando ENTREGADA:
-# el badge CERRADA solo aparece con la cadena completa.
-BADGE_POR_NIVEL = {
+BADGE_POR_NIVEL_REF = {
     "evaluacion": "EN_APROBACION",
     "determinacion": "APROBADA",
     "autorizacion": "AUTORIZADA",
@@ -87,6 +85,10 @@ BADGE_POR_NIVEL = {
     "entrega": "ENTREGADA",
     "cierre": "ENTREGADA",
 }
+# Compatibilidad con código legado interno
+ROLES_NIVEL = ROLES_NIVEL_REF
+ALCANCE_NIVEL = ALCANCE_NIVEL_REF
+BADGE_POR_NIVEL = BADGE_POR_NIVEL_REF
 
 ROLES_ADMIN = (1, 2)
 OBS_MIN = 10
@@ -172,68 +174,39 @@ def listar_cadena_flujo(db: Session) -> dict:
 
 
 def listar_cadena(db: Session) -> dict:
-    """GET /aprobacion/cadena: niveles, roles, alcance y cadenas por modalidad."""
-    default = [f["nivel"] for f in _rows(db, """
-        SELECT nivel FROM rida.aprobacion_cadena_ayuda
-        WHERE activo AND id_modalidad IS NULL
-        ORDER BY orden
-    """, {})]
-    if not default:
-        default = list(NIVELES_AYUDA)
-    por_modalidad: dict = {}
-    for f in _rows(db, """
-        SELECT id_modalidad, nivel FROM rida.aprobacion_cadena_ayuda
-        WHERE activo AND id_modalidad IS NOT NULL
-        ORDER BY id_modalidad, orden
-    """, {}):
-        por_modalidad.setdefault(str(f["id_modalidad"]), []).append(f["nivel"])
-    por_modalidad = {k: v for k, v in por_modalidad.items() if v != default}
-    ids_roles = sorted({r for roles in ROLES_NIVEL.values() for r in roles}) or [0]
-    roles_meta = {f["id_rol"]: f["nombre"] for f in _rows(
-        db, "SELECT id_rol, nombre FROM usuarios.rol WHERE id_rol = ANY(:ids)",
-        {"ids": ids_roles})}
-    return {
-        "niveles": [
-            {
-                "codigo": nivel,
-                "label": ETIQUETA_NIVEL[nivel],
-                "roles": list(ROLES_NIVEL[nivel]),
-                "alcance": ALCANCE_NIVEL[nivel],
-                "orden": i,
-                "nom_roles": [roles_meta.get(r, f"Rol {r}") for r in ROLES_NIVEL[nivel]],
-            }
-            for i, nivel in enumerate(NIVELES_AYUDA, start=1)
-        ],
-        "default": default,
-        "por_modalidad": por_modalidad,
-    }
+    """Compatibilidad legada: delega al workflow real (fuente de verdad BD)."""
+    return listar_cadena_flujo(db)
 
 
 # ============================================================================
 #  Motor de aprobaciones: cadena, filas y estado derivado
+#  Fuente de verdad: rida.workflow_nivel / rida.workflow_aprobacion (motor_aprobacion).
 # ============================================================================
 
-def resolver_cadena(db: Session, id_modalidad: int) -> list[str]:
+def resolver_cadena(db: Session, id_modalidad: int = None) -> list[str]:
+    """Cadena activa desde workflow BD (id_modalidad se ignora: AH usa workflow único)."""
     filas = _rows(db, """
-        SELECT nivel FROM rida.aprobacion_cadena_ayuda
-        WHERE activo AND (id_modalidad = :id_modalidad
-            OR (id_modalidad IS NULL AND NOT EXISTS (
-                SELECT 1 FROM rida.aprobacion_cadena_ayuda c2
-                WHERE c2.activo AND c2.id_modalidad = :id_modalidad)))
-        ORDER BY orden
-    """, {"id_modalidad": id_modalidad})
+        SELECT wn.nivel
+        FROM rida.workflow_nivel wn
+        JOIN rida.workflow_definicion wd ON wd.id_workflow = wn.id_workflow
+        WHERE wd.codigo = 'AYUDA_HUMANITARIA' AND wn.activo = TRUE
+        ORDER BY wn.orden
+    """, {})
     return [f["nivel"] for f in filas] or list(NIVELES_AYUDA)
 
 
-def asegurar_aprobaciones(db: Session, id_solicitud: int, id_modalidad: int) -> list[str]:
-    """Crea las filas pendiente que falten (ON CONFLICT DO NOTHING)."""
+def asegurar_aprobaciones(db: Session, id_solicitud: int, id_modalidad: int = None) -> list[str]:
+    """Asegura filas pendientes en rida.workflow_aprobacion (tabla real del motor)."""
+    wf = _row(db, "SELECT id_workflow FROM rida.workflow_definicion WHERE codigo='AYUDA_HUMANITARIA' AND activo=TRUE", {})
     cadena = resolver_cadena(db, id_modalidad)
-    db.execute(text("""
-        INSERT INTO rida.aprobaciones_ayuda_humanitaria (id_solicitud, nivel, estado)
-        SELECT :id_solicitud, v.nivel, 'pendiente'
-        FROM unnest(CAST(:cadena AS text[])) AS v(nivel)
-        ON CONFLICT (id_solicitud, nivel) DO NOTHING
-    """), {"id_solicitud": id_solicitud, "cadena": cadena})
+    if not wf:
+        return cadena
+    for nivel in cadena:
+        db.execute(text("""
+            INSERT INTO rida.workflow_aprobacion (id_solicitud, id_workflow, nivel, estado)
+            VALUES (:id, :wf, :nivel, 'pendiente')
+            ON CONFLICT (id_solicitud, nivel) DO NOTHING
+        """), {"id": id_solicitud, "wf": wf["id_workflow"], "nivel": nivel})
     return cadena
 
 
@@ -264,25 +237,17 @@ def estado_global(niveles: dict, cadena: list[str], etapa: str | None = None) ->
 
 
 def get_aprobaciones(db: Session, id_solicitud: int, user: dict | None = None) -> dict | None:
-    """Maquina completa: delega al motor hibrido comun."""
+    """Máquina completa de aprobación AH.
+
+    Fuente de verdad: workflow AYUDA_HUMANITARIA (rida.workflow_nivel/definicion),
+    ejecutado por api.motor_aprobacion.service.
+    """
     from ..motor_aprobacion import service as motor_service
     u = user or {"id_usuario": None, "id_rol": 1}
     try:
         return motor_service.obtener_aprobacion(db, id_solicitud, "AYUDA_HUMANITARIA", u)
-    except Exception:
+    except HTTPException:
         return None
-    badge = estado_global(niveles, cadena, sol["etapa"])
-    return {
-        "id_solicitud": sol["id_solicitud"],
-        "id_modalidad": sol["id_modalidad"],
-        "etapa": sol["etapa"],
-        "cadena": cadena,
-        "estado_global": badge,
-        "badge": badge_de(db, badge),
-        "mi_nivel": mi_nivel,
-        "niveles": aprobaciones,
-        "aprobaciones": [aprobaciones[n] for n in cadena],
-    }
 
 
 # ============================================================================
@@ -304,23 +269,24 @@ def _alcance_cumple(nivel: str, user: dict, sol: dict) -> bool:
 
 
 def validar_nivel(db: Session, user: dict, sol: dict, nivel: str, cadena: list[str]) -> None:
+    """Valida usando workflow BD (fuente de verdad)."""
     if nivel not in cadena:
-        raise HTTPException(
-            status_code=400,
-            detail=f"El nivel '{nivel}' no pertenece a la cadena de esta solicitud "
-                   f"(modalidad {sol['id_modalidad']}): {cadena}")
+        raise HTTPException(status_code=400, detail=f"El nivel '{nivel}' no pertenece a la cadena AH: {cadena}")
     if user.get("id_rol") in ROLES_ADMIN:
         return
-    if nivel not in _niveles_del_usuario(user):
-        raise HTTPException(
-            status_code=403,
-            detail=f"Rol {user.get('id_rol')} no autorizado para el nivel '{nivel}' "
-                   f"(roles permitidos: {ROLES_NIVEL.get(nivel, ())})")
-    if not _alcance_cumple(nivel, user, sol):
-        raise HTTPException(
-            status_code=403,
-            detail=f"El nivel '{nivel}' exige alcance {ALCANCE_NIVEL[nivel]} y el "
-                   f"expediente está fuera de su jurisdicción")
+    cfg = _row(db, """
+        SELECT wn.roles, wn.alcance
+        FROM rida.workflow_nivel wn
+        JOIN rida.workflow_definicion wd ON wd.id_workflow=wn.id_workflow
+        WHERE wd.codigo='AYUDA_HUMANITARIA' AND wn.nivel=:n AND wn.activo=TRUE
+    """, {"n": nivel})
+    roles = [int(r) for r in ((cfg or {}).get("roles") or ROLES_NIVEL_REF.get(nivel, ()))]
+    alcance = (cfg or {}).get("alcance") or ALCANCE_NIVEL_REF.get(nivel, "nacional")
+    if user.get("id_rol") not in roles:
+        raise HTTPException(status_code=403, detail=f"Rol {user.get('id_rol')} no autorizado para '{nivel}' (roles permitidos: {roles})")
+    if alcance == "departamento":
+        if user.get("id_departamento") is None or user.get("id_departamento") != sol.get("id_departamento"):
+            raise HTTPException(status_code=403, detail=f"El nivel '{nivel}' exige alcance departamental y el expediente está fuera de su jurisdicción")
 
 
 def validar_scope(db: Session, user: dict, id_solicitud: int) -> dict:
@@ -619,31 +585,16 @@ def _checklist_instancia1_completo(db: Session, id_solicitud: int) -> bool:
 
 def iniciar_motor(db: Session, id_solicitud: int, id_usuario: int,
                   user: dict | None = None, observaciones: str | None = None) -> dict:
-    if user is not None:
-        validar_scope(db, user, id_solicitud)
-    sol = _sol_or_404(db, id_solicitud)
-    if sol["etapa"] == "EN_APROBACION":
-        # Ya iniciado: idempotente, solo asegura las filas de la cadena activa.
-        asegurar_aprobaciones(db, id_solicitud, sol["id_modalidad"])
+    """Inicia motor AH (fuente de verdad: motor_aprobacion + workflow BD)."""
+    from ..motor_aprobacion import service as motor_service
+    u = user or {"id_usuario": id_usuario, "id_rol": 1}
+    # motor_aprobacion valida scope/gate ENVIADA+checklist y crea workflow_aprobacion
+    res = motor_service.iniciar_motor(db, id_solicitud, "AYUDA_HUMANITARIA", u)
+    if observaciones:
+        _registrar_paso(db, id_solicitud, 1, "Inicio del motor de ayuda humanitaria (paso 4)",
+                        "INICIAR_AYUDA", "EN_APROBACION", observaciones, id_usuario)
         db.commit()
-        return get_aprobaciones(db, id_solicitud, user)
-    if sol["etapa"] != "ENVIADA":
-        raise HTTPException(
-            status_code=409,
-            detail=f"Solo se puede iniciar el motor desde ENVIADA (actual: {sol['etapa']})")
-    if not _checklist_instancia1_completo(db, id_solicitud):
-        raise HTTPException(
-            status_code=409,
-            detail="El inicio del motor exige el checklist de instancia 1 completo "
-                   "(documentos del UGR)")
-    db.execute(text("""
-        UPDATE rida.solicitud SET etapa = 'EN_APROBACION' WHERE id_solicitud = :id
-    """), {"id": id_solicitud})
-    asegurar_aprobaciones(db, id_solicitud, sol["id_modalidad"])
-    _registrar_paso(db, id_solicitud, 1, "Inicio del motor de ayuda humanitaria (paso 4)",
-                    "INICIAR_AYUDA", "EN_APROBACION", observaciones, id_usuario)
-    db.commit()
-    return get_aprobaciones(db, id_solicitud, user)
+    return res
 
 
 # ============================================================================
@@ -652,118 +603,18 @@ def iniciar_motor(db: Session, id_solicitud: int, id_usuario: int,
 
 def aprobar_nivel(db: Session, id_solicitud: int, nivel: str, id_usuario: int,
                   user: dict | None = None) -> dict:
-    if nivel not in NIVELES_AYUDA:
-        raise HTTPException(status_code=400, detail=f"Nivel inválido: {nivel}")
-    sol = _sol_or_404(db, id_solicitud)
-    if sol["etapa"] != "EN_APROBACION":
-        raise HTTPException(
-            status_code=409,
-            detail=f"El motor debe estar iniciado (etapa EN_APROBACION, actual: {sol['etapa']})")
-    cadena = asegurar_aprobaciones(db, id_solicitud, sol["id_modalidad"])
-    if user is not None:
-        validar_nivel(db, user, sol, nivel, cadena)
-
-    niveles = _get_niveles(db, id_solicitud)
-    orden = cadena.index(nivel)
-    # Regla 1.3: SECUENCIAL - el nivel anterior debe estar aprobado.
-    if orden > 0:
-        anterior = cadena[orden - 1]
-        if _estado_nivel(niveles, anterior) != "aprobado":
-            raise HTTPException(
-                status_code=409,
-                detail=f"Cadena secuencial: '{anterior}' debe estar aprobado antes "
-                       f"de aprobar '{nivel}'")
-    venia_observado = _estado_nivel(niveles, nivel) == "observado"
-
-    db.execute(text("""
-        UPDATE rida.aprobaciones_ayuda_humanitaria
-        SET estado = 'aprobado', observacion = NULL,
-            por = :por, fecha = CURRENT_TIMESTAMP
-        WHERE id_solicitud = :id AND nivel = :nivel
-    """), {"id": id_solicitud, "nivel": nivel, "por": id_usuario})
-
-    # Regla 1.5: al re-aprobar un nivel devuelto, el que habia devuelto
-    # (siguiente en la cadena) vuelve a pendiente y puede decidir de nuevo.
-    if venia_observado and orden < len(cadena) - 1:
-        siguiente = cadena[orden + 1]
-        db.execute(text("""
-            UPDATE rida.aprobaciones_ayuda_humanitaria
-            SET estado = 'pendiente'
-            WHERE id_solicitud = :id AND nivel = :siguiente
-              AND estado = 'espera_correccion'
-        """), {"id": id_solicitud, "siguiente": siguiente})
-
-    db.commit()
-    resultado = get_aprobaciones(db, id_solicitud, user)
-
-    # Regla 1.6: cadena completa -> CERRADA (ancla de etapa).
-    if resultado["estado_global"] == "CERRADA" and sol["etapa"] != "CERRADA":
-        db.execute(text("""
-            UPDATE rida.solicitud SET etapa = 'CERRADA', fecha_cierre = NOW()
-            WHERE id_solicitud = :id
-        """), {"id": id_solicitud})
-        _registrar_paso(db, id_solicitud, orden + 1, "Ayuda humanitaria completada",
-                        "CERRAR", "CERRADA", "Todos los niveles del motor aprobados",
-                        id_usuario)
-        db.commit()
-        resultado = get_aprobaciones(db, id_solicitud, user)
-    else:
-        _registrar_paso(db, id_solicitud, orden + 1,
-                        f"Aprobación {ETIQUETA_NIVEL[nivel]}", "APROBAR",
-                        "EN_APROBACION", None, id_usuario)
-        db.commit()
-    return resultado
+    """Aprueba nivel AH delegando al motor (fuente de verdad BD)."""
+    from ..motor_aprobacion import service as motor_service
+    u = user or {"id_usuario": id_usuario, "id_rol": 1}
+    return motor_service.aprobar_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", nivel, u, None)
 
 
 def devolver_nivel(db: Session, id_solicitud: int, nivel: str, observacion: str,
                    id_usuario: int, user: dict | None = None) -> dict:
-    if nivel not in NIVELES_AYUDA:
-        raise HTTPException(status_code=400, detail=f"Nivel inválido: {nivel}")
-    sol = _sol_or_404(db, id_solicitud)
-    if sol["etapa"] != "EN_APROBACION":
-        raise HTTPException(
-            status_code=409,
-            detail=f"El motor debe estar iniciado (etapa EN_APROBACION, actual: {sol['etapa']})")
-    cadena = asegurar_aprobaciones(db, id_solicitud, sol["id_modalidad"])
-    orden = cadena.index(nivel)
-    if orden <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail=f"No se puede devolver desde el primer nivel de la cadena ('{nivel}')")
-    if user is not None:
-        validar_nivel(db, user, sol, nivel, cadena)
-    if not observacion or len(observacion) < OBS_MIN:
-        raise HTTPException(
-            status_code=422,
-            detail=f"La observación es obligatoria y debe tener al menos "
-                   f"{OBS_MIN} caracteres (actual: {len(observacion or '')})")
-    anterior = cadena[orden - 1]
-    niveles = _get_niveles(db, id_solicitud)
-    if _estado_nivel(niveles, anterior) != "aprobado":
-        raise HTTPException(
-            status_code=400,
-            detail=f"Solo se puede devolver a '{anterior}' si está aprobado "
-                   f"(estado actual: {_estado_nivel(niveles, anterior)})")
-
-    # Regla 2: el nivel devuelto guarda el motivo; el que devuelve espera.
-    db.execute(text("""
-        UPDATE rida.aprobaciones_ayuda_humanitaria
-        SET estado = 'observado', observacion = :obs,
-            por = :por, fecha = CURRENT_TIMESTAMP
-        WHERE id_solicitud = :id AND nivel = :anterior
-    """), {"id": id_solicitud, "anterior": anterior, "obs": observacion, "por": id_usuario})
-    db.execute(text("""
-        UPDATE rida.aprobaciones_ayuda_humanitaria
-        SET estado = 'espera_correccion', observacion = NULL,
-            por = :por, fecha = CURRENT_TIMESTAMP
-        WHERE id_solicitud = :id AND nivel = :nivel
-    """), {"id": id_solicitud, "nivel": nivel, "por": id_usuario})
-
-    _registrar_paso(db, id_solicitud, orden, f"Devolución de {ETIQUETA_NIVEL[nivel]} a "
-                    f"{ETIQUETA_NIVEL[anterior]}", "DEVOLVER", "EN_APROBACION",
-                    observacion, id_usuario)
-    db.commit()
-    return get_aprobaciones(db, id_solicitud, user)
+    """Devuelve nivel AH delegando al motor (fuente de verdad BD)."""
+    from ..motor_aprobacion import service as motor_service
+    u = user or {"id_usuario": id_usuario, "id_rol": 1}
+    return motor_service.devolver_nivel(db, id_solicitud, "AYUDA_HUMANITARIA", nivel, observacion or "", u)
 
 
 # ============================================================================
@@ -892,7 +743,7 @@ def ejecutar_motor_calculo(db: Session, id_solicitud: int, user: dict | None,
             db, id_solicitud, user["id_usuario"] if user else None,
             por_familia, version_map)
         _registrar_paso(db, id_solicitud, 2, "Motor de cálculo", "EJECUTAR_CALCULO",
-                        "EN_APROBACION", None, user["id_usuario"] if user else id_usuario,
+                        "EN_APROBACION", None, user["id_usuario"] if user else None,
                         nivel="determinacion", tipo_evento="CALCULO_EJECUTADO",
                         metadata={"articulos": len(agregados), "familias": len(por_familia)})
         db.commit()

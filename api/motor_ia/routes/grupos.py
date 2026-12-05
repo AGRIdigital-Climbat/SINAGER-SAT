@@ -10,7 +10,7 @@ from ..db.queries import (
     eliminar_grupo,
     listar_grupos_solo_ids,
 )
-from ..security import _validar_token_api
+from ..security import require_admin_motoria
 
 router = APIRouter(prefix="/grupos", tags=["MotorIA > Grupos"])
 
@@ -63,7 +63,7 @@ def documentos_del_grupo(grupo_id: int):
     return {"grupo_id": grupo_id, "documento_ids": listar_grupos_solo_ids(grupo_id)}
 
 
-@router.post("", status_code=201, dependencies=[Depends(_validar_token_api)])
+@router.post("", status_code=201, dependencies=[Depends(require_admin_motoria)])
 def crear(req: GrupoCreate):
     """Crea un grupo de documentos. Endpoint publico (sin token)."""
     nombre = req.nombre.strip()
@@ -80,7 +80,7 @@ def crear(req: GrupoCreate):
     return {"mensaje": "Grupo creado correctamente", "grupo_id": grupo_id}
 
 
-@router.put("/{grupo_id}", dependencies=[Depends(_validar_token_api)])
+@router.put("/{grupo_id}", dependencies=[Depends(require_admin_motoria)])
 def editar(grupo_id: int, req: GrupoUpdate):
     """Actualiza nombre, descripcion y/o documentos de un grupo."""
     grupo = obtener_grupo(grupo_id)
@@ -105,7 +105,7 @@ def editar(grupo_id: int, req: GrupoUpdate):
     return {"mensaje": "Grupo actualizado correctamente", "grupo_id": grupo_id}
 
 
-@router.delete("/{grupo_id}", dependencies=[Depends(_validar_token_api)])
+@router.delete("/{grupo_id}", dependencies=[Depends(require_admin_motoria)])
 def borrar(grupo_id: int):
     """Elimina un grupo (no elimina los documentos, solo la agrupacion)."""
     grupo = obtener_grupo(grupo_id)

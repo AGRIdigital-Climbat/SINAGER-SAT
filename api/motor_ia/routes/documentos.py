@@ -19,7 +19,7 @@ from ..db.queries import (
 from ..config import BASE_DIR, UPLOAD_DIR
 from ..core.rag import procesar_documento
 from ..core.verificacion import verificar_documento
-from ..security import _validar_token_api
+from ..security import require_admin_motoria
 
 router = APIRouter(prefix="/documentos", tags=["MotorIA > Documentos"])
 
@@ -85,7 +85,7 @@ def _respuesta_descarga(documento_id, inline=False):
     )
 
 
-@router.post("", dependencies=[Depends(_validar_token_api)])
+@router.post("", dependencies=[Depends(require_admin_motoria)])
 def subir_documento(
     archivo: UploadFile = File(..., description="Archivo PDF a subir e indexar."),
     titulo: str = Form(..., description="Titulo del documento para la biblioteca."),
@@ -219,7 +219,7 @@ class DocumentoUpdate(BaseModel):
     fecha_publicacion: Optional[str] = Field(None, description="Fecha YYYY-MM-DD (opcional).")
 
 
-@router.put("/{documento_id}", dependencies=[Depends(_validar_token_api)])
+@router.put("/{documento_id}", dependencies=[Depends(require_admin_motoria)])
 def editar_documento(documento_id: int, req: DocumentoUpdate):
     """Edita titulo, tipo y fecha de publicacion de un documento."""
     if not req.titulo.strip():
@@ -258,7 +258,7 @@ def chunks_documento(
     return SuccessResponse(message="Chunks listados", data=chunks, total=total)
 
 
-@router.delete("/{documento_id}", dependencies=[Depends(_validar_token_api)])
+@router.delete("/{documento_id}", dependencies=[Depends(require_admin_motoria)])
 def borrar_documento(documento_id: int):
     """Elimina un documento y su archivo de disco."""
     doc = obtener_documento(documento_id)
@@ -274,7 +274,7 @@ def borrar_documento(documento_id: int):
     return {"mensaje": "Documento eliminado correctamente"}
 
 
-@router.post("/{documento_id}/verificar", dependencies=[Depends(_validar_token_api)])
+@router.post("/{documento_id}/verificar", dependencies=[Depends(require_admin_motoria)])
 def verificar(documento_id: int):
     """Evaluacion de calidad por documento: precision@1/3/5 y similitud."""
     if not obtener_documento(documento_id):

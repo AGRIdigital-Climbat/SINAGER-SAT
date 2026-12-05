@@ -22,9 +22,58 @@ class AlmacenesService:
         rol = usuario.get("id_rol")
         return rol in (1, 2)
 
+    def _es_superadmin(self, usuario: dict) -> bool:
+        return usuario.get("id_rol") == 1
+
     def _es_videci_nacional(self, usuario: dict) -> bool:
         rol = usuario.get("id_rol")
         return rol in (1, 2)  # VIDECI nacional / admin
+
+    def _puede_escribir_almacenes(self, usuario: dict) -> bool:
+        rol = usuario.get("id_rol")
+        if rol == 1:
+            return False  # Superadmin solo lectura (según regla solicitada)
+        if rol in (2, 14):
+            return True
+        if rol == 6:
+            return True  # UGR municipio: gestión dentro de su alcance
+        if rol in (7,):
+            return True
+        return False
+
+    def _check_scope_almacen(self, usuario: dict, almacen: dict, *, write: bool = False):
+        if self._es_admin(usuario):
+            return
+        rol = usuario.get("id_rol")
+        if write and rol == 1:
+            raise Exception("Superadmin solo tiene acceso de lectura")
+        if rol == 6:
+            u_mun = usuario.get("id_municipio")
+            if u_mun and almacen.get("id_municipio") and int(almacen["id_municipio"]) != int(u_mun):
+                raise Exception("El almacén está fuera de su municipio (UGR)")
+            return
+        if rol == 14:
+            u_mun = usuario.get("id_municipio")
+            u_dep = usuario.get("id_departamento")
+            if u_mun and almacen.get("id_municipio") and int(almacen["id_municipio"]) != int(u_mun):
+                raise Exception("El almacén está fuera de su territorio")
+            if u_dep and almacen.get("id_departamento") and int(almacen["id_departamento"]) != int(u_dep):
+                raise Exception("El almacén está fuera de su territorio")
+            return
+        # Otros roles con contexto territorial
+        u_mun = usuario.get("id_municipio")
+        u_dep = usuario.get("id_departamento")
+        if u_mun and almacen.get("id_municipio") and int(almacen["id_municipio"]) != int(u_mun):
+            raise Exception("El almacén está fuera de su municipio")
+        if u_dep and almacen.get("id_departamento") and int(almacen["id_departamento"]) != int(u_dep):
+            raise Exception("El almacén está fuera de su departamento")
+
+    def _get_almacen_or_404(self, id_almacen: int, usuario: dict, *, write: bool = False) -> dict:
+        alm = self.obtener_almacen(id_almacen)
+        if not alm:
+            raise Exception("Almacén no encontrado")
+        self._check_scope_almacen(usuario, alm, write=write)
+        return alm
 
     def _first(self, sql: str, params: dict = None):
         row = self.db.execute(text(sql), params or {}).mappings().first()
@@ -32,6 +81,34 @@ class AlmacenesService:
 
     def _all(self, sql: str, params: dict = None):
         return [dict(r) for r in self.db.execute(text(sql), params or {}).mappings().all()]
+
+    def _page_params(self, params: dict, limit: int, skip: int, todos: bool) -> tuple[str, dict]:
+        page = "" if todos else " LIMIT :limit OFFSET :skip"
+        qp = {**params} if todos else {**params, "limit": limit, "skip": skip}
+        return page, qp
+
+    def _order_by(self, value: Optional[str], allowed: dict, default: str) -> str:
+        if not value:
+            return default
+        key = str(value).strip().lower()
+        return allowed.get(key, default)
+
+    def _parse_date(self, value: Any) -> Any:
+        if value is None or value == "":
+            return None
+        if hasattr(value, "isoformat") and not isinstance(value, str):
+            try:
+                return value.isoformat()
+            except Exception:
+                return value
+        return str(value)
+
+    def _sql_dt(self, name: str, value: Any) -> tuple[str, Any]:
+        """Devuelve (expresion_sql, valor) evitando :: en bind params de SQLAlchemy text()."""
+        v = self._parse_date(value)
+        if isinstance(v, str) and len(v) == 10:
+            return f"CAST(:{name} AS date)", v
+        return f"CAST(:{name} AS timestamp)", v
 
     def _normaliza_ci(self, valor: Optional[str]) -> str:
         return "".join(re.findall(r"\d+", valor or ""))
@@ -216,24 +293,31 @@ class AlmacenesService:
 
     def listar_almacenes(self, usuario: dict, limit: int = 100, skip: int = 0, todos: bool = False,
                          nivel: Optional[str] = None, estado: Optional[str] = None, q: Optional[str] = None,
-                         id_municipio: Optional[int] = None, id_departamento: Optional[int] = None) -> tuple[list, int]:
+                         id_municipio: Optional[int] = None, id_departamento: Optional[int] = None,
+                         id_responsable_operativo: Optional[int] = None, order_by: Optional[str] = None) -> tuple[list, int]:
         where = ["1=1"]
-        p = {}
+        p: dict[str, Any] = {}
+        # Fase 1: por defecto solo municipal (puede sobreescribirse explícitamente)
+        if not nivel:
+            nivel = "municipal"
         if not self._es_admin(usuario):
             rol = usuario.get("id_rol")
-            if rol == 14:  # Almacén - solo su territorio
+            if rol == 6 and usuario.get("id_municipio"):
+                where.append("a.id_municipio = :um")
+                p["um"] = usuario["id_municipio"]
+            elif rol == 14:
                 if usuario.get("id_municipio"):
-                    where.append("(a.id_municipio = :um)")
+                    where.append("a.id_municipio = :um")
                     p["um"] = usuario["id_municipio"]
                 elif usuario.get("id_departamento"):
-                    where.append("(a.id_departamento = :ud)")
+                    where.append("a.id_departamento = :ud")
                     p["ud"] = usuario["id_departamento"]
             else:
                 if usuario.get("id_municipio"):
-                    where.append("(a.id_municipio = :um)")
+                    where.append("a.id_municipio = :um")
                     p["um"] = usuario["id_municipio"]
                 elif usuario.get("id_departamento"):
-                    where.append("(a.id_departamento = :ud)")
+                    where.append("a.id_departamento = :ud")
                     p["ud"] = usuario["id_departamento"]
         if nivel:
             where.append("a.nivel = :nivel")
@@ -242,7 +326,7 @@ class AlmacenesService:
             where.append("a.estado = :estado")
             p["estado"] = estado
         if q:
-            where.append("(LOWER(a.nombre) LIKE LOWER(:q) OR LOWER(a.codigo) LIKE LOWER(:q))")
+            where.append("(LOWER(a.nombre) LIKE LOWER(:q) OR LOWER(COALESCE(a.codigo,'')) LIKE LOWER(:q) OR LOWER(COALESCE(a.direccion,'')) LIKE LOWER(:q))")
             p["q"] = f"%{q}%"
         if id_municipio:
             where.append("a.id_municipio = :id_municipio")
@@ -250,21 +334,42 @@ class AlmacenesService:
         if id_departamento:
             where.append("a.id_departamento = :id_departamento")
             p["id_departamento"] = id_departamento
+        if id_responsable_operativo:
+            where.append("a.id_responsable_operativo = :id_responsable_operativo")
+            p["id_responsable_operativo"] = id_responsable_operativo
 
         w = " AND ".join(where)
+        order = self._order_by(order_by, {
+            "reciente": "a.fecha_creacion DESC NULLS LAST, a.id_almacen DESC",
+            "nombre_asc": "a.nombre ASC, a.id_almacen DESC",
+            "nombre_desc": "a.nombre DESC, a.id_almacen DESC",
+            "codigo_asc": "a.codigo ASC, a.id_almacen DESC",
+        }, "a.fecha_creacion DESC NULLS LAST, a.id_almacen DESC")
         total = self.db.execute(text(f"SELECT COUNT(*) AS total FROM rida.almacen a WHERE {w}"), p).scalar() or 0
-
-        page = "" if todos else " LIMIT :limit OFFSET :skip"
-        qp = {**p, "limit": limit, "skip": skip} if not todos else p
-        sql = f"SELECT a.* FROM rida.almacen a WHERE {w} ORDER BY a.fecha_creacion DESC, a.id_almacen DESC {page}"
+        page, qp = self._page_params(p, limit, skip, todos)
+        sql = f"SELECT a.* FROM rida.almacen a WHERE {w} ORDER BY {order} {page}"
         rows = self.db.execute(text(sql), qp).mappings().all()
-        return [dict(r) for r in rows], total
+        return [dict(r) for r in rows], int(total)
 
     def obtener_almacen(self, id_almacen: int) -> dict:
         row = self.db.execute(text("SELECT * FROM rida.almacen WHERE id_almacen = :id"), {"id": id_almacen}).mappings().first()
         return dict(row) if row else None
 
     def crear_almacen(self, data: dict, usuario: dict) -> dict:
+        self._get_almacen_or_404  # no-op reference guard
+        if not self._puede_escribir_almacenes(usuario):
+            raise Exception("No autorizado para crear almacenes")
+        rol = usuario.get("id_rol")
+        if rol == 6:
+            u_mun = usuario.get("id_municipio")
+            if not u_mun:
+                raise Exception("Usuario UGR sin municipio asignado")
+            data["id_municipio"] = u_mun
+            if data.get("nivel") == "municipal" and data.get("id_municipio") and int(data["id_municipio"]) != int(u_mun):
+                raise Exception("UGR solo puede crear almacenes de su municipio")
+        if data.get("nivel") and data.get("nivel") != "municipal":
+            raise Exception("Fase 1: solo se permiten almacenes de nivel municipal")
+        data.setdefault("nivel", "municipal")
         maxid = self.db.execute(text("SELECT COALESCE(MAX(id_almacen),0)+1 FROM rida.almacen")).scalar()
         codigo = data.get("codigo") or f"ALM-{datetime.now().year}-{maxid:06d}"
         sql = text("""
@@ -277,7 +382,17 @@ class AlmacenesService:
         return dict(row)
 
     def actualizar_almacen(self, id_almacen: int, data: dict, usuario: dict) -> dict:
+        if not self._puede_escribir_almacenes(usuario):
+            raise Exception("No autorizado para modificar almacenes")
+        self._get_almacen_or_404(id_almacen, usuario, write=True)
         data = {k: v for k, v in data.items() if v is not None}
+        if data.get("nivel") and data.get("nivel") != "municipal":
+            raise Exception("Fase 1: solo se permiten almacenes de nivel municipal")
+        rol = usuario.get("id_rol")
+        if rol == 6:
+            u_mun = usuario.get("id_municipio")
+            if u_mun and "id_municipio" in data and data["id_municipio"] and int(data["id_municipio"]) != int(u_mun):
+                raise Exception("UGR solo puede gestionar almacenes de su municipio")
         if not data:
             return self.obtener_almacen(id_almacen)
         sets = ", ".join([f"{k}=:{k}" for k in data.keys()])
@@ -286,21 +401,45 @@ class AlmacenesService:
         self.db.commit()
         return dict(row) if row else None
 
-    def eliminar_almacen(self, id_almacen: int) -> bool:
-        res = self.db.execute(text("UPDATE rida.almacen SET estado='INACTIVO', fecha_modificacion=NOW() WHERE id_almacen=:id"), {"id": id_almacen})
+    def eliminar_almacen(self, id_almacen: int, usuario: dict) -> bool:
+        if not self._puede_escribir_almacenes(usuario):
+            raise Exception("No autorizado para eliminar almacenes")
+        self._get_almacen_or_404(id_almacen, usuario, write=True)
+        deps = self._first("""
+            SELECT
+              (SELECT COUNT(*) FROM rida.almacen_stock WHERE id_almacen=:id) AS stock,
+              (SELECT COUNT(*) FROM rida.almacen_movimiento WHERE id_almacen=:id) AS movimientos,
+              (SELECT COUNT(*) FROM rida.almacen_entrada WHERE id_almacen=:id) AS entradas,
+              (SELECT COUNT(*) FROM rida.entrega WHERE id_almacen=:id) AS salidas,
+              (SELECT COUNT(*) FROM rida.almacen_solicitud WHERE id_almacen=:id) AS solicitudes
+        """, {"id": id_almacen}) or {}
+        bloqueos = {k: int(v or 0) for k, v in deps.items() if int(v or 0) > 0}
+        if bloqueos:
+            detalle = ", ".join(f"{k}={v}" for k, v in bloqueos.items())
+            raise Exception(f"CONFLICTO: No se puede eliminar el almacén porque tiene registros asociados ({detalle}). Solo se puede eliminar si está vacío; si ya fue usado, cámbielo a INACTIVO.")
+        res = self.db.execute(text("DELETE FROM rida.almacen WHERE id_almacen=:id"), {"id": id_almacen})
         self.db.commit()
         return res.rowcount > 0
 
     # Solicitudes
     def crear_solicitud_salida(self, id_almacen: int, data: dict, usuario: dict) -> dict:
+        self._get_almacen_or_404(id_almacen, usuario, write=True)
+        if not self._puede_escribir_almacenes(usuario):
+            raise Exception("No autorizado para crear solicitudes de salida")
+        if not (data.get("motivo") or "").strip():
+            raise Exception("motivo es obligatorio")
+        if not data.get("detalle"):
+            raise Exception("Debe incluir al menos un artículo en detalle")
         maxid = self.db.execute(text("SELECT COALESCE(MAX(id_solicitud_salida),0)+1 FROM rida.almacen_solicitud")).scalar()
         nro = f"SOL-SAL-{datetime.now().year}-{maxid:06d}"
+        fecha_sol = data.get("fecha_solicitud")
         sql = text("""
             INSERT INTO rida.almacen_solicitud (nro_solicitud,id_solicitud,id_almacen,id_municipio,id_departamento,tipo,motivo,id_usuario_solicita,estado,observaciones,fecha_solicitud)
-            VALUES (:nro_solicitud,:id_solicitud,:id_almacen,:id_municipio,:id_departamento,:tipo,:motivo,:id_usuario_solicita,'SOLICITADA',:observaciones,NOW())
+            VALUES (:nro_solicitud,:id_solicitud,:id_almacen,:id_municipio,:id_departamento,:tipo,:motivo,:id_usuario_solicita,'SOLICITADA',:observaciones,COALESCE(:fecha_solicitud, NOW()))
             RETURNING id_solicitud_salida
         """)
-        id_sol = self.db.execute(sql, {**data, "nro_solicitud": nro, "id_almacen": id_almacen, "id_usuario_solicita": usuario.get("id_usuario")}).scalar()
+        payload = {**data, "nro_solicitud": nro, "id_almacen": id_almacen, "id_usuario_solicita": usuario.get("id_usuario"), "fecha_solicitud": fecha_sol}
+        id_sol = self.db.execute(sql, payload).scalar()
         for d in data.get("detalle", []):
             self.db.execute(text("""
                 INSERT INTO rida.almacen_solicitud_detalle (id_solicitud_salida,id_articulo,cantidad_solicitada,observaciones)
@@ -309,107 +448,488 @@ class AlmacenesService:
         self.db.commit()
         return {"id_solicitud_salida": id_sol, "nro_solicitud": nro, "estado": "SOLICITADA"}
 
-    def listar_solicitudes_salida(self, id_almacen: int, limit: int = 100, skip: int = 0, todos: bool = False, estado: Optional[str] = None) -> tuple[list, int]:
+    def listar_solicitudes_salida(self, id_almacen: int, usuario: dict, *, limit: int = 100, skip: int = 0, todos: bool = False,
+                                   estado: Optional[str] = None, tipo: Optional[str] = None, q: Optional[str] = None,
+                                   id_solicitud: Optional[int] = None, fecha_desde: Optional[str] = None,
+                                   fecha_hasta: Optional[str] = None, order_by: Optional[str] = None) -> tuple[list, int]:
+        self._get_almacen_or_404(id_almacen, usuario)
         where = ["s.id_almacen = :id"]
-        p = {"id": id_almacen}
+        p: dict[str, Any] = {"id": id_almacen}
         if estado:
             where.append("s.estado = :estado")
             p["estado"] = estado
+        if tipo:
+            where.append("s.tipo = :tipo")
+            p["tipo"] = tipo
+        if id_solicitud:
+            where.append("s.id_solicitud = :id_solicitud")
+            p["id_solicitud"] = id_solicitud
+        if q:
+            where.append("(LOWER(COALESCE(s.nro_solicitud,'')) LIKE LOWER(:q) OR LOWER(COALESCE(s.motivo,'')) LIKE LOWER(:q) OR LOWER(COALESCE(s.observaciones,'')) LIKE LOWER(:q))")
+            p["q"] = f"%{q}%"
+        if fecha_desde:
+            where.append("s.fecha_solicitud >= CAST(:fecha_desde AS timestamp)")
+            p["fecha_desde"] = self._parse_date(fecha_desde)
+        if fecha_hasta:
+            fh = self._parse_date(fecha_hasta)
+            if isinstance(fh, str) and len(fh) == 10:
+                where.append("s.fecha_solicitud < (CAST(:fecha_hasta AS date) + interval '1 day')")
+            else:
+                where.append("s.fecha_solicitud <= CAST(:fecha_hasta AS timestamp)")
+            p["fecha_hasta"] = fh
         w = " AND ".join(where)
+        order = self._order_by(order_by, {
+            "reciente": "s.fecha_solicitud DESC, s.id_solicitud_salida DESC",
+            "fecha_asc": "s.fecha_solicitud ASC, s.id_solicitud_salida ASC",
+            "fecha_desc": "s.fecha_solicitud DESC, s.id_solicitud_salida DESC",
+        }, "s.fecha_solicitud DESC, s.id_solicitud_salida DESC")
         total = self.db.execute(text(f"SELECT COUNT(*) FROM rida.almacen_solicitud s WHERE {w}"), p).scalar() or 0
-        page = "" if todos else " LIMIT :limit OFFSET :skip"
-        qp = {**p, "limit": limit, "skip": skip} if not todos else p
-        sql = f"SELECT s.* FROM rida.almacen_solicitud s WHERE {w} ORDER BY s.fecha_solicitud DESC {page}"
+        page, qp = self._page_params(p, limit, skip, todos)
+        sql = f"SELECT s.* FROM rida.almacen_solicitud s WHERE {w} ORDER BY {order} {page}"
         rows = self.db.execute(text(sql), qp).mappings().all()
-        return [dict(r) for r in rows], total
+        return [dict(r) for r in rows], int(total)
 
     def aprobar_solicitud_salida(self, id_solicitud_salida: int, data: dict, usuario: dict) -> dict:
         if not self._es_videci_nacional(usuario):
             raise Exception("Solo VIDECI nacional puede aprobar/rechazar solicitudes")
-        sql = text("UPDATE rida.almacen_solicitud SET estado='APROBADA', id_usuario_autoriza=:u, fecha_autorizacion=NOW(), observaciones=COALESCE(:obs, observaciones) WHERE id_solicitud_salida=:id RETURNING *")
+        actual = self._first("SELECT estado FROM rida.almacen_solicitud WHERE id_solicitud_salida=:id", {"id": id_solicitud_salida})
+        if not actual:
+            raise Exception("Solicitud de salida no encontrada")
+        if actual.get("estado") != "SOLICITADA":
+            raise Exception(f"CONFLICTO: La solicitud no puede aprobarse en estado {actual.get('estado')}")
+        sql = text("""UPDATE rida.almacen_solicitud
+            SET estado='APROBADA', id_usuario_autoriza=:u, fecha_autorizacion=NOW(), observaciones=COALESCE(:obs, observaciones)
+            WHERE id_solicitud_salida=:id AND estado='SOLICITADA' RETURNING *""")
         row = self.db.execute(sql, {"u": usuario.get("id_usuario"), "obs": data.get("motivo_justificacion"), "id": id_solicitud_salida}).mappings().first()
+        if not row:
+            raise Exception("CONFLICTO: La solicitud cambió de estado")
         self.db.commit()
-        return dict(row) if row else None
+        return dict(row)
 
     def rechazar_solicitud_salida(self, id_solicitud_salida: int, data: dict, usuario: dict) -> dict:
         if not self._es_videci_nacional(usuario):
             raise Exception("Solo VIDECI nacional puede aprobar/rechazar solicitudes")
-        sql = text("UPDATE rida.almacen_solicitud SET estado='RECHAZADA', id_usuario_autoriza=:u, fecha_autorizacion=NOW(), motivo_rechazo=:m WHERE id_solicitud_salida=:id RETURNING *")
-        row = self.db.execute(sql, {"u": usuario.get("id_usuario"), "m": data.get("motivo_rechazo"), "id": id_solicitud_salida}).mappings().first()
+        motivo = (data.get("motivo_rechazo") or "").strip()
+        if len(motivo) < 10:
+            raise Exception("motivo_rechazo es obligatorio (mínimo 10 caracteres)")
+        actual = self._first("SELECT estado FROM rida.almacen_solicitud WHERE id_solicitud_salida=:id", {"id": id_solicitud_salida})
+        if not actual:
+            raise Exception("Solicitud de salida no encontrada")
+        if actual.get("estado") != "SOLICITADA":
+            raise Exception(f"CONFLICTO: La solicitud no puede rechazarse en estado {actual.get('estado')}")
+        sql = text("""UPDATE rida.almacen_solicitud
+            SET estado='RECHAZADA', id_usuario_autoriza=:u, fecha_autorizacion=NOW(), motivo_rechazo=:m
+            WHERE id_solicitud_salida=:id AND estado='SOLICITADA' RETURNING *""")
+        row = self.db.execute(sql, {"u": usuario.get("id_usuario"), "m": motivo, "id": id_solicitud_salida}).mappings().first()
+        if not row:
+            raise Exception("CONFLICTO: La solicitud cambió de estado")
         self.db.commit()
-        return dict(row) if row else None
+        return dict(row)
 
-    def cobertura_necesidades_rida(self, params: dict) -> list:
+    def cobertura_necesidades_rida(self, params: dict, usuario: dict = None) -> list:
         where = ["1=1"]
-        p = {}
+        p: dict[str, Any] = {}
+        usuario = usuario or {}
+        if not self._es_admin(usuario):
+            if usuario.get("id_municipio"):
+                where.append("e.id_municipio = :u_municipio")
+                p["u_municipio"] = usuario["id_municipio"]
+            elif usuario.get("id_departamento"):
+                where.append("e.id_departamento = :u_departamento")
+                p["u_departamento"] = usuario["id_departamento"]
         if params.get("id_municipio"):
             where.append("e.id_municipio = :id_municipio")
             p["id_municipio"] = params["id_municipio"]
         if params.get("id_departamento"):
             where.append("e.id_departamento = :id_departamento")
             p["id_departamento"] = params["id_departamento"]
+        if params.get("id_evento_rida"):
+            where.append("fr.id_evento_rida = :id_evento_rida")
+            p["id_evento_rida"] = params["id_evento_rida"]
         if params.get("id_solicitud"):
             where.append("fr.id_evento_rida = (SELECT s.id_evento_rida FROM rida.solicitud s WHERE s.id_solicitud = :id_solicitud)")
             p["id_solicitud"] = params["id_solicitud"]
+        where_sql = " AND ".join(where)
         sql = f"""
         SELECT n.id_articulo, a.nombre, a.unidad_de_medida,
+               ev.id_evento_rida, ev.codigo AS codigo_rida,
+               COALESCE(ce.nombre, ce.codigo, CAST(ev.id_estado AS TEXT)) AS estado_evento,
+               e.id_municipio, mun.nombre AS municipio,
                COALESCE(SUM(n.cantidad),0) as necesidad_total,
                COALESCE((SELECT SUM(st.cantidad_disponible) FROM rida.almacen_stock st WHERE st.id_articulo = n.id_articulo),0) as disponible_total
         FROM rida.necesidad n
         JOIN rida.familia f ON f.id_familia = n.id_familia
         JOIN rida.formulario_rida fr ON fr.id_formulario = f.id_formulario
         JOIN rida.evento_rida ev ON ev.id_evento_rida = fr.id_evento_rida
+        LEFT JOIN rida.cat_estado_evento ce ON ce.id_estado_evento = ev.id_estado
         JOIN edan.edan e ON e.id_edan = ev.id_edan
+        LEFT JOIN shared.municipio mun ON mun.id = e.id_municipio
         JOIN rida.cat_articulo a ON a.id_articulo = n.id_articulo
-        WHERE {' AND '.join(where)}
-        GROUP BY n.id_articulo, a.nombre, a.unidad_de_medida
-        ORDER BY n.id_articulo
+        WHERE {where_sql}
+        GROUP BY n.id_articulo, a.nombre, a.unidad_de_medida, ev.id_evento_rida, ev.codigo, ce.nombre, ce.codigo, ev.id_estado, e.id_municipio, mun.nombre
+        ORDER BY ev.id_evento_rida DESC NULLS LAST, a.nombre ASC, n.id_articulo ASC
         """
         rows = self.db.execute(text(sql), p).mappings().all()
         res = []
         for r in rows:
             need = float(r['necesidad_total'] or 0)
             disp = float(r['disponible_total'] or 0)
-            res.append({**dict(r), 'faltante': max(0, need - disp), 'cobertura_pct': round((disp/need*100) if need>0 else 100, 2)})
+            cubierto = min(need, disp)
+            pendiente = max(0, need - disp)
+            res.append({
+                **dict(r),
+                "necesidad": r.get("nombre"),
+                "requerido": need,
+                "cubierto": cubierto,
+                "pendiente": pendiente,
+                "faltante": pendiente,
+                "cobertura_pct": round((disp/need*100) if need>0 else 100, 2),
+            })
         return res
 
+    def _resolver_proveedor_donante(self, data: dict, usuario: dict) -> dict:
+        donante = data.get("donante") or {}
+        if not isinstance(donante, dict):
+            donante = {}
+        id_proveedor = data.get("id_proveedor") or donante.get("id_proveedor")
+        nombre = (donante.get("nombre") or data.get("proveedor_donante") or "").strip() or None
+        tipo_donante = (donante.get("tipo_donante") or "INSTITUCION").strip().upper()
+        tipos_validos = {
+            "INSTITUCION", "ONG", "GOBIERNO", "EMPRESA", "OTRO",
+            "ORGANISMO_INTERNACIONAL", "INSTITUCION_PUBLICA", "INSTITUCION_PRIVADA", "PERSONA"
+        }
+        if tipo_donante not in tipos_validos:
+            raise Exception("tipo_donante inválido")
+
+        if id_proveedor:
+            prov = self._first("SELECT * FROM rida.proveedor WHERE id_proveedor=:id", {"id": id_proveedor})
+            if not prov:
+                raise Exception("Proveedor/donante no encontrado")
+            if prov.get("activo") is False:
+                raise Exception("Proveedor/donante inactivo")
+            return {
+                "id_proveedor": prov["id_proveedor"],
+                "proveedor_donante": prov.get("nombre"),
+                "proveedor": prov,
+            }
+
+        if not nombre:
+            return {"id_proveedor": None, "proveedor_donante": None, "proveedor": None}
+
+        existente = self._first(
+            """
+            SELECT * FROM rida.proveedor
+            WHERE LOWER(TRIM(nombre)) = LOWER(TRIM(:nombre))
+            ORDER BY id_proveedor
+            LIMIT 1
+            """,
+            {"nombre": nombre},
+        )
+        if existente:
+            return {
+                "id_proveedor": existente["id_proveedor"],
+                "proveedor_donante": existente.get("nombre") or nombre,
+                "proveedor": existente,
+            }
+
+        # Crear proveedor maestro para trazabilidad (catálogo rida.proveedor)
+        row = self.db.execute(text("""
+            INSERT INTO rida.proveedor (
+                nombre, tipo_donante, nit, rubro, representante, telefono, activo,
+                sigla, email, direccion, pais, contacto, observaciones,
+                fecha_creacion, fecha_modificacion, id_usuario_crea, id_usuario_modifica
+            ) VALUES (
+                :nombre, :tipo_donante, :nit, :rubro, :representante, :telefono, TRUE,
+                :sigla, :email, :direccion, :pais, :contacto, :observaciones,
+                NOW(), NOW(), :id_usuario, :id_usuario
+            )
+            RETURNING *
+        """), {
+            "nombre": nombre,
+            "tipo_donante": tipo_donante,
+            "nit": donante.get("nit"),
+            "rubro": donante.get("rubro"),
+            "representante": donante.get("representante"),
+            "telefono": donante.get("telefono"),
+            "sigla": donante.get("sigla"),
+            "email": donante.get("email"),
+            "direccion": donante.get("direccion"),
+            "pais": donante.get("pais") or "Bolivia",
+            "contacto": donante.get("contacto"),
+            "observaciones": donante.get("observaciones"),
+            "id_usuario": usuario.get("id_usuario"),
+        }).mappings().first()
+        prov = dict(row) if row else None
+        return {
+            "id_proveedor": prov["id_proveedor"] if prov else None,
+            "proveedor_donante": nombre,
+            "proveedor": prov,
+        }
+
+    def _validar_evento_rida(self, id_evento_rida: Optional[int]):
+        if not id_evento_rida:
+            return None
+        ev = self._first(
+            """
+            SELECT ev.id_evento_rida, ev.id_edan, ed.id_tipo_evento, ed.fecha_evento
+            FROM rida.evento_rida ev
+            LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+            WHERE ev.id_evento_rida=:id
+            """,
+            {"id": id_evento_rida},
+        )
+        if not ev:
+            raise Exception("Evento RIDA no encontrado")
+        return ev
+
+    def _validar_solicitud_rida(self, id_solicitud: Optional[int], id_evento_rida: Optional[int] = None):
+        if not id_solicitud:
+            return None
+        sol = self._first(
+            "SELECT id_solicitud, id_evento_rida, id_modalidad, etapa, id_municipio, id_departamento FROM rida.solicitud WHERE id_solicitud=:id",
+            {"id": id_solicitud},
+        )
+        if not sol:
+            raise Exception("Solicitud RIDA no encontrada")
+        if id_evento_rida and sol.get("id_evento_rida") and int(sol["id_evento_rida"]) != int(id_evento_rida):
+            raise Exception("La solicitud no pertenece al evento RIDA indicado")
+        return sol
+
     def crear_nea(self, id_almacen: int, data: dict, usuario: dict) -> dict:
+        self._get_almacen_or_404(id_almacen, usuario, write=True)
+        if not self._puede_escribir_almacenes(usuario):
+            raise Exception("No autorizado para registrar entradas")
+        if not data.get("detalle"):
+            raise Exception("Debe registrar al menos un artículo en el detalle")
+
+        tipo = data.get("tipo")
+        id_evento_rida = data.get("id_evento_rida")
+        id_solicitud = data.get("id_solicitud")
+        evento = self._validar_evento_rida(id_evento_rida)
+        solicitud = self._validar_solicitud_rida(id_solicitud, id_evento_rida or (evento or {}).get("id_evento_rida"))
+        if solicitud and not id_evento_rida:
+            id_evento_rida = solicitud.get("id_evento_rida")
+
+        donante = self._resolver_proveedor_donante(data, usuario)
+        proveedor_donante = donante.get("proveedor_donante")
+        id_proveedor = donante.get("id_proveedor")
+
+        if tipo == "DONACION" and not id_proveedor and not proveedor_donante:
+            raise Exception("Las donaciones deben indicar donante/proveedor (id_proveedor o donante.nombre/proveedor_donante)")
+        if tipo == "DONACION" and not id_evento_rida:
+            raise Exception("Las donaciones deben indicar id_evento_rida para trazabilidad")
+
+        self._valida_documento_repos(data.get("id_documento_soporte"))
+
         maxid = self.db.execute(text("SELECT COALESCE(MAX(id_entrada),0)+1 FROM rida.almacen_entrada")).scalar()
         nro = f"NEA-{datetime.now().year}-{maxid:06d}"
         sql = text("""
-            INSERT INTO rida.almacen_entrada (nro_nea,id_almacen,tipo,proveedor_donante,id_documento_soporte,fecha_entrada,hora_entrada,observaciones,id_usuario_registra,estado,fecha_creacion,fecha_modificacion)
-            VALUES (:nro_nea,:id_almacen,:tipo,:proveedor_donante,:id_documento_soporte,:fecha_entrada,:hora_entrada,:observaciones,:id_usuario_registra,'REGISTRADA',NOW(),NOW())
+            INSERT INTO rida.almacen_entrada (
+                nro_nea,id_almacen,tipo,proveedor_donante,id_proveedor,id_evento_rida,id_solicitud,
+                id_documento_soporte,fecha_entrada,hora_entrada,observaciones,
+                id_usuario_registra,estado,fecha_creacion,fecha_modificacion
+            )
+            VALUES (
+                :nro_nea,:id_almacen,:tipo,:proveedor_donante,:id_proveedor,:id_evento_rida,:id_solicitud,
+                :id_documento_soporte,:fecha_entrada,:hora_entrada,:observaciones,
+                :id_usuario_registra,'REGISTRADA',NOW(),NOW()
+            )
             RETURNING id_entrada
         """)
-        id_ent = self.db.execute(sql, {**data, "nro_nea": nro, "id_almacen": id_almacen, "id_usuario_registra": usuario.get("id_usuario")}).scalar()
+        id_ent = self.db.execute(sql, {
+            "nro_nea": nro,
+            "id_almacen": id_almacen,
+            "tipo": tipo,
+            "proveedor_donante": proveedor_donante,
+            "id_proveedor": id_proveedor,
+            "id_evento_rida": id_evento_rida,
+            "id_solicitud": id_solicitud,
+            "id_documento_soporte": data.get("id_documento_soporte"),
+            "fecha_entrada": data.get("fecha_entrada"),
+            "hora_entrada": data.get("hora_entrada"),
+            "observaciones": data.get("observaciones"),
+            "id_usuario_registra": usuario.get("id_usuario"),
+        }).scalar()
+
+        totales = {"items": 0, "cantidad_total": 0.0, "peso_total_kg": 0.0, "volumen_total_m3": 0.0, "valor_total_bs": 0.0}
+
         for d in data.get("detalle", []):
+            id_articulo = d.get("id_articulo")
+            art = self._first("""
+                SELECT id_articulo, codigo, nombre, unidad_de_medida, peso_unitario_kg, volumen_unitario_m3,
+                       controla_lote, controla_vencimiento, activo
+                FROM rida.cat_articulo WHERE id_articulo=:id
+            """, {"id": id_articulo})
+            if not art:
+                raise Exception(f"Artículo no encontrado: {id_articulo}")
+            if art.get("activo") is False:
+                raise Exception(f"Artículo inactivo: {id_articulo}")
+
             cantidad = float(d.get("cantidad") or 0)
+            if cantidad <= 0:
+                raise Exception("La cantidad debe ser mayor a 0")
+
+            unidad = (d.get("unidad_de_medida") or art.get("unidad_de_medida") or "unidad")
+            unidad = str(unidad).strip()
+            art_unidad = str(art.get("unidad_de_medida") or "unidad").strip()
+            if unidad.lower() != art_unidad.lower():
+                raise Exception(f"Unidad inválida para artículo {id_articulo}: esperado '{art_unidad}', recibido '{unidad}'")
+
+            lote = d.get("lote")
+            fv = d.get("fecha_vencimiento")
+            if art.get("controla_lote") and not lote:
+                raise Exception(f"El artículo {art.get('nombre')} requiere lote")
+            if art.get("controla_vencimiento") and not fv:
+                raise Exception(f"El artículo {art.get('nombre')} requiere fecha de vencimiento")
+
+            peso_unit = d.get("peso_unitario_kg")
+            vol_unit = d.get("volumen_unitario_m3")
+            peso_unit = float(art.get("peso_unitario_kg")) if peso_unit is None and art.get("peso_unitario_kg") is not None else (float(peso_unit) if peso_unit is not None else None)
+            vol_unit = float(art.get("volumen_unitario_m3")) if vol_unit is None and art.get("volumen_unitario_m3") is not None else (float(vol_unit) if vol_unit is not None else None)
+            peso_total = cantidad * peso_unit if peso_unit is not None else None
+            vol_total = cantidad * vol_unit if vol_unit is not None else None
+            valor_unit = float(d.get("valor_unitario_bs") or 0)
+            valor_total = float(d.get("valor_total_bs") or (valor_unit * cantidad))
+
             self.db.execute(text("""
-                INSERT INTO rida.almacen_entrada_detalle (id_entrada,id_articulo,cantidad,lote,fecha_vencimiento,valor_unitario_bs,valor_total_bs)
-                VALUES (:id_entrada,:id_articulo,:cantidad,:lote,:fecha_vencimiento,:valor_unitario_bs,:valor_total_bs)
-            """), {"id_entrada": id_ent, **d, "valor_total_bs": float(d.get("valor_unitario_bs") or 0)*cantidad})
+                INSERT INTO rida.almacen_entrada_detalle (
+                    id_entrada,id_articulo,cantidad,lote,fecha_vencimiento,valor_unitario_bs,valor_total_bs,
+                    unidad_de_medida,peso_unitario_kg,volumen_unitario_m3,peso_total_kg,volumen_total_m3,observaciones
+                ) VALUES (
+                    :id_entrada,:id_articulo,:cantidad,:lote,:fecha_vencimiento,:valor_unitario_bs,:valor_total_bs,
+                    :unidad_de_medida,:peso_unitario_kg,:volumen_unitario_m3,:peso_total_kg,:volumen_total_m3,:observaciones
+                )
+            """), {
+                "id_entrada": id_ent,
+                "id_articulo": id_articulo,
+                "cantidad": cantidad,
+                "lote": lote,
+                "fecha_vencimiento": fv,
+                "valor_unitario_bs": valor_unit,
+                "valor_total_bs": valor_total,
+                "unidad_de_medida": art_unidad,
+                "peso_unitario_kg": peso_unit,
+                "volumen_unitario_m3": vol_unit,
+                "peso_total_kg": peso_total,
+                "volumen_total_m3": vol_total,
+                "observaciones": d.get("observaciones"),
+            })
+
+            obs_mov = d.get("observaciones") or data.get("observaciones")
+            if tipo == "DONACION" and proveedor_donante:
+                pref = f"Donación de {proveedor_donante}"
+                obs_mov = f"{pref}. {obs_mov}" if obs_mov else pref
+
             self.db.execute(text("""
-                INSERT INTO rida.almacen_movimiento (id_almacen,id_articulo,lote,fecha_vencimiento,tipo_movimiento,cantidad_signed,cantidad_abs,referencia_tipo,referencia_id,nro_documento,id_usuario,fecha_movimiento)
-                VALUES (:id_almacen,:id_articulo,:lote,:fecha_vencimiento,'ENTRADA',:cantidad,:cantidad,'NEA',:id_entrada,:nro_nea,:id_usuario,NOW())
-            """), {"id_almacen": id_almacen, "id_usuario": usuario.get("id_usuario"), "nro_nea": nro, "id_entrada": id_ent, "cantidad": cantidad, **{k:v for k,v in d.items() if k in ['id_articulo','lote','fecha_vencimiento']}})
+                INSERT INTO rida.almacen_movimiento (
+                    id_almacen,id_articulo,lote,fecha_vencimiento,tipo_movimiento,cantidad_signed,cantidad_abs,
+                    referencia_tipo,referencia_id,nro_documento,id_usuario,fecha_movimiento,observacion
+                )
+                VALUES (
+                    :id_almacen,:id_articulo,:lote,:fecha_vencimiento,'ENTRADA',:cantidad,:cantidad,
+                    'NEA',:id_entrada,:nro_nea,:id_usuario,NOW(),:observacion
+                )
+            """), {
+                "id_almacen": id_almacen,
+                "id_articulo": id_articulo,
+                "lote": lote,
+                "fecha_vencimiento": fv,
+                "cantidad": cantidad,
+                "id_entrada": id_ent,
+                "nro_nea": nro,
+                "id_usuario": usuario.get("id_usuario"),
+                "observacion": obs_mov,
+            })
+
+            totales["items"] += 1
+            totales["cantidad_total"] += cantidad
+            totales["valor_total_bs"] += valor_total
+            if peso_total is not None:
+                totales["peso_total_kg"] += peso_total
+            if vol_total is not None:
+                totales["volumen_total_m3"] += vol_total
+
+        # Trazabilidad cruzada con apoyo externo (si existe tabla v2.73.0)
+        try:
+            nested = self.db.begin_nested()
+            apoyo_exists = self._first("SELECT to_regclass('rida.apoyo_externo') AS reg") or {}
+            if apoyo_exists.get("reg") and tipo == "DONACION":
+                for d in data.get("detalle", []):
+                    art = self._first("SELECT id_articulo, unidad_de_medida, peso_unitario_kg, volumen_unitario_m3 FROM rida.cat_articulo WHERE id_articulo=:id", {"id": d.get("id_articulo")}) or {}
+                    cantidad = float(d.get("cantidad") or 0)
+                    peso_unit = d.get("peso_unitario_kg", art.get("peso_unitario_kg"))
+                    vol_unit = d.get("volumen_unitario_m3", art.get("volumen_unitario_m3"))
+                    self.db.execute(text("""
+                        INSERT INTO rida.apoyo_externo (
+                            id_proveedor, donante_nombre, id_evento_rida, id_solicitud, id_almacen_entrada,
+                            id_articulo, cantidad, unidad, peso_kg, volumen_m3, valor_bs, fecha_apoyo,
+                            id_documento, observaciones, id_usuario_crea, id_usuario_modifica
+                        ) VALUES (
+                            :id_proveedor, :donante_nombre, :id_evento_rida, :id_solicitud, :id_almacen_entrada,
+                            :id_articulo, :cantidad, :unidad, :peso_kg, :volumen_m3, :valor_bs, :fecha_apoyo,
+                            :id_documento, :observaciones, :id_usuario, :id_usuario
+                        )
+                    """), {
+                        "id_proveedor": id_proveedor,
+                        "donante_nombre": proveedor_donante,
+                        "id_evento_rida": id_evento_rida,
+                        "id_solicitud": id_solicitud,
+                        "id_almacen_entrada": id_ent,
+                        "id_articulo": d.get("id_articulo"),
+                        "cantidad": cantidad,
+                        "unidad": (d.get("unidad_de_medida") or art.get("unidad_de_medida") or "unidad"),
+                        "peso_kg": (cantidad * float(peso_unit)) if peso_unit is not None else None,
+                        "volumen_m3": (cantidad * float(vol_unit)) if vol_unit is not None else None,
+                        "valor_bs": float(d.get("valor_total_bs") or (float(d.get("valor_unitario_bs") or 0) * cantidad)),
+                        "fecha_apoyo": data.get("fecha_entrada"),
+                        "id_documento": data.get("id_documento_soporte"),
+                        "observaciones": d.get("observaciones") or data.get("observaciones"),
+                        "id_usuario": usuario.get("id_usuario"),
+                    })
+            nested.commit()
+        except Exception:
+            # Integración opcional: no bloquear NEA si apoyo_externo difiere/esquema no disponible
+            try:
+                nested.rollback()
+            except Exception:
+                pass
+
         self.db.commit()
-        return {"id_entrada": id_ent, "nro_nea": nro}
+        return {
+            "id_entrada": id_ent,
+            "nro_nea": nro,
+            "tipo": tipo,
+            "id_almacen": id_almacen,
+            "id_proveedor": id_proveedor,
+            "proveedor_donante": proveedor_donante,
+            "id_evento_rida": id_evento_rida,
+            "id_solicitud": id_solicitud,
+            "totales": totales,
+        }
 
     def listar_entradas(self, id_almacen: Optional[int] = None, usuario: dict = None, *,
                         limit: int = 100, skip: int = 0, todos: bool = False,
                         tipo: Optional[str] = None, estado: Optional[str] = None,
                         q: Optional[str] = None, fecha_desde: Optional[str] = None,
-                        fecha_hasta: Optional[str] = None):
+                        fecha_hasta: Optional[str] = None, id_evento_rida: Optional[int] = None,
+                        id_proveedor: Optional[int] = None, donante_q: Optional[str] = None,
+                        order_by: Optional[str] = None):
         conds = ["1=1"]
-        params = {}
-        if not self._es_admin(usuario or {}):
-            if (usuario or {}).get("id_municipio"):
+        params: dict[str, Any] = {}
+        usuario = usuario or {}
+        if not self._es_admin(usuario):
+            rol = usuario.get("id_rol")
+            if rol == 6 and usuario.get("id_municipio"):
                 conds.append("al.id_municipio = :u_municipio")
                 params["u_municipio"] = usuario["id_municipio"]
-            elif (usuario or {}).get("id_departamento"):
+            elif usuario.get("id_municipio"):
+                conds.append("al.id_municipio = :u_municipio")
+                params["u_municipio"] = usuario["id_municipio"]
+            elif usuario.get("id_departamento"):
                 conds.append("al.id_departamento = :u_departamento")
                 params["u_departamento"] = usuario["id_departamento"]
         if id_almacen:
+            self._get_almacen_or_404(id_almacen, usuario)
             conds.append("ne.id_almacen = :id_almacen")
             params["id_almacen"] = id_almacen
         if tipo:
@@ -418,29 +938,59 @@ class AlmacenesService:
         if estado:
             conds.append("ne.estado = :estado")
             params["estado"] = estado
+        if id_evento_rida:
+            conds.append("ne.id_evento_rida = :id_evento_rida")
+            params["id_evento_rida"] = id_evento_rida
+        if id_proveedor:
+            conds.append("ne.id_proveedor = :id_proveedor")
+            params["id_proveedor"] = id_proveedor
+        if donante_q:
+            conds.append("(LOWER(COALESCE(p.nombre, ne.proveedor_donante, '')) LIKE LOWER(:donante_q))")
+            params["donante_q"] = f"%{donante_q}%"
         if q:
-            conds.append("(LOWER(ne.nro_nea) LIKE LOWER(:q) OR LOWER(COALESCE(ne.proveedor_donante,'')) LIKE LOWER(:q))")
+            conds.append("""(LOWER(ne.nro_nea) LIKE LOWER(:q)
+                OR LOWER(COALESCE(ne.proveedor_donante,'')) LIKE LOWER(:q)
+                OR LOWER(COALESCE(p.nombre,'')) LIKE LOWER(:q)
+                OR LOWER(COALESCE(ne.observaciones,'')) LIKE LOWER(:q))""")
             params["q"] = f"%{q}%"
         if fecha_desde:
-            conds.append("ne.fecha_entrada >= :fecha_desde")
-            params["fecha_desde"] = fecha_desde
+            conds.append("ne.fecha_entrada >= CAST(:fecha_desde AS date)")
+            params["fecha_desde"] = self._parse_date(fecha_desde)
         if fecha_hasta:
-            conds.append("ne.fecha_entrada <= :fecha_hasta")
-            params["fecha_hasta"] = fecha_hasta
+            conds.append("ne.fecha_entrada <= CAST(:fecha_hasta AS date)")
+            params["fecha_hasta"] = self._parse_date(fecha_hasta)
         where = " AND ".join(conds)
-        page = "" if todos else " LIMIT :limit OFFSET :skip"
-        qp = {**params, "limit": limit, "skip": skip} if not todos else params
-        total = self._first(f"SELECT COUNT(*) AS total FROM rida.almacen_entrada ne JOIN rida.almacen al ON al.id_almacen=ne.id_almacen WHERE {where}", params) or {"total": 0}
+        order = self._order_by(order_by, {
+            "reciente": "ne.fecha_entrada DESC, ne.id_entrada DESC",
+            "fecha_desc": "ne.fecha_entrada DESC, ne.id_entrada DESC",
+            "fecha_asc": "ne.fecha_entrada ASC, ne.id_entrada ASC",
+        }, "ne.fecha_entrada DESC, ne.id_entrada DESC")
+        page, qp = self._page_params(params, limit, skip, todos)
+        total = self._first(f"""
+            SELECT COUNT(*) AS total
+            FROM rida.almacen_entrada ne
+            JOIN rida.almacen al ON al.id_almacen=ne.id_almacen
+            LEFT JOIN rida.proveedor p ON p.id_proveedor=ne.id_proveedor
+            WHERE {where}
+        """, params) or {"total": 0}
         rows = self._all(f"""
             SELECT ne.*, al.nombre AS almacen_nombre,
+                   p.nombre AS donante_nombre, p.tipo_donante, p.sigla AS donante_sigla,
+                   ed.fecha_evento, ev.id_edan,
                    COUNT(DISTINCT ned.id_detalle_entrada) AS detalles,
-                   COALESCE(SUM(ned.cantidad),0) AS cantidad_total
+                   COALESCE(SUM(ned.cantidad),0) AS cantidad_total,
+                   COALESCE(SUM(ned.peso_total_kg),0) AS peso_total_kg,
+                   COALESCE(SUM(ned.volumen_total_m3),0) AS volumen_total_m3,
+                   COALESCE(SUM(ned.valor_total_bs),0) AS valor_total_bs
             FROM rida.almacen_entrada ne
             JOIN rida.almacen al ON al.id_almacen = ne.id_almacen
+            LEFT JOIN rida.proveedor p ON p.id_proveedor = ne.id_proveedor
+            LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = ne.id_evento_rida
+            LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
             LEFT JOIN rida.almacen_entrada_detalle ned ON ned.id_entrada = ne.id_entrada
             WHERE {where}
-            GROUP BY ne.id_entrada, al.nombre
-            ORDER BY ne.fecha_entrada DESC, ne.id_entrada DESC
+            GROUP BY ne.id_entrada, al.nombre, p.nombre, p.tipo_donante, p.sigla, ed.fecha_evento, ev.id_edan
+            ORDER BY {order}
             {page}
         """, qp)
         return rows, int(total["total"] or 0)
@@ -448,9 +998,14 @@ class AlmacenesService:
     def obtener_entrada(self, id_entrada: int, usuario: dict = None) -> dict:
         row = self._first(
             """
-            SELECT ne.*, al.nombre AS almacen_nombre, al.nivel AS almacen_nivel, al.id_municipio, al.id_departamento
+            SELECT ne.*, al.nombre AS almacen_nombre, al.nivel AS almacen_nivel, al.id_municipio, al.id_departamento,
+                   p.nombre AS donante_nombre, p.tipo_donante, p.sigla AS donante_sigla, p.nit AS donante_nit,
+                   ed.fecha_evento, ev.id_edan, ed.id_tipo_evento
             FROM rida.almacen_entrada ne
             JOIN rida.almacen al ON al.id_almacen = ne.id_almacen
+            LEFT JOIN rida.proveedor p ON p.id_proveedor = ne.id_proveedor
+            LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = ne.id_evento_rida
+            LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
             WHERE ne.id_entrada = :id
             """,
             {"id": id_entrada},
@@ -464,7 +1019,13 @@ class AlmacenesService:
                 raise Exception("La entrada está fuera de su departamento")
         row["detalle"] = self._all(
             """
-            SELECT ned.*, a.codigo, a.nombre AS articulo, a.unidad_de_medida
+            SELECT ned.*,
+                   a.codigo, a.nombre AS articulo, a.unidad_de_medida AS articulo_unidad,
+                   COALESCE(ned.unidad_de_medida, a.unidad_de_medida) AS unidad_de_medida,
+                   COALESCE(ned.peso_unitario_kg, a.peso_unitario_kg) AS peso_unitario_kg_eff,
+                   COALESCE(ned.volumen_unitario_m3, a.volumen_unitario_m3) AS volumen_unitario_m3_eff,
+                   COALESCE(ned.peso_total_kg, ned.cantidad * a.peso_unitario_kg) AS peso_total_kg,
+                   COALESCE(ned.volumen_total_m3, ned.cantidad * a.volumen_unitario_m3) AS volumen_total_m3
             FROM rida.almacen_entrada_detalle ned
             LEFT JOIN rida.cat_articulo a ON a.id_articulo = ned.id_articulo
             WHERE ned.id_entrada = :id
@@ -472,6 +1033,13 @@ class AlmacenesService:
             """,
             {"id": id_entrada},
         )
+        row["totales"] = {
+            "items": len(row["detalle"]),
+            "cantidad_total": float(sum(float(d.get("cantidad") or 0) for d in row["detalle"])),
+            "peso_total_kg": float(sum(float(d.get("peso_total_kg") or 0) for d in row["detalle"])),
+            "volumen_total_m3": float(sum(float(d.get("volumen_total_m3") or 0) for d in row["detalle"])),
+            "valor_total_bs": float(sum(float(d.get("valor_total_bs") or 0) for d in row["detalle"])),
+        }
         return row
 
     def _derive_tipo_pecosa(self, data: dict) -> str:
@@ -601,17 +1169,13 @@ class AlmacenesService:
         )
         if not ent:
             raise Exception("PECOSA no encontrada")
+        self._get_almacen_or_404(int(ent["id_almacen"]), usuario, write=True)
+        if not self._puede_escribir_almacenes(usuario):
+            raise Exception("No autorizado para despachar PECOSA")
         if ent.get("estado") in ("ANULADA", "CERRADA"):
             raise Exception("PECOSA anulada o cerrada")
         if ent.get("estado_despacho") == "DESPACHADA":
-            return {
-                "id_entrega": id_entrega,
-                "despachado": False,
-                "estado": ent["estado"],
-                "estado_despacho": ent["estado_despacho"],
-                "nro_orden": ent.get("nro_orden"),
-                "movimientos_creados": 0,
-            }
+            raise Exception("CONFLICTO: La PECOSA ya fue despachada")
 
         detalles = self._all(
             """
@@ -733,13 +1297,27 @@ class AlmacenesService:
                        id_evento_rida: Optional[int] = None, id_departamento: Optional[int] = None,
                        id_municipio: Optional[int] = None, q: Optional[str] = None,
                        fecha_desde: Optional[str] = None, fecha_hasta: Optional[str] = None,
+                       order_by: Optional[str] = None,
                        limit: int = 100, skip: int = 0, todos: bool = False):
         conds = ["1=1"]
-        params = {}
+        params: dict[str, Any] = {}
+        usuario = usuario or {}
+        if not self._es_admin(usuario):
+            rol = usuario.get("id_rol")
+            if rol == 6 and usuario.get("id_municipio"):
+                conds.append("COALESCE(s.id_municipio, a.id_municipio) = :u_municipio")
+                params["u_municipio"] = usuario["id_municipio"]
+            elif usuario.get("id_municipio"):
+                conds.append("COALESCE(s.id_municipio, a.id_municipio) = :u_municipio")
+                params["u_municipio"] = usuario["id_municipio"]
+            elif usuario.get("id_departamento"):
+                conds.append("COALESCE(s.id_departamento, a.id_departamento) = :u_departamento")
+                params["u_departamento"] = usuario["id_departamento"]
         if id_solicitud:
             conds.append("e.id_solicitud=:id_solicitud")
             params["id_solicitud"] = id_solicitud
         if id_almacen:
+            self._get_almacen_or_404(id_almacen, usuario)
             conds.append("e.id_almacen=:id_almacen")
             params["id_almacen"] = id_almacen
         if tipo:
@@ -761,15 +1339,24 @@ class AlmacenesService:
             conds.append("s.id_municipio=:id_municipio")
             params["id_municipio"] = id_municipio
         if q:
-            conds.append("(LOWER(e.nro_orden) LIKE LOWER(:q) OR LOWER(COALESCE(e.responsable,'')) LIKE LOWER(:q) OR LOWER(COALESCE(e.observaciones,'')) LIKE LOWER(:q))")
+            conds.append("(LOWER(COALESCE(e.nro_orden,'')) LIKE LOWER(:q) OR LOWER(COALESCE(e.responsable,'')) LIKE LOWER(:q) OR LOWER(COALESCE(e.observaciones,'')) LIKE LOWER(:q))")
             params["q"] = f"%{q}%"
         if fecha_desde:
-            conds.append("COALESCE(e.fecha_salida, e.fecha_creacion) >= :desde")
-            params["desde"] = fecha_desde
+            conds.append("COALESCE(e.fecha_salida, e.fecha_creacion) >= CAST(:desde AS timestamp)")
+            params["desde"] = self._parse_date(fecha_desde)
         if fecha_hasta:
-            conds.append("COALESCE(e.fecha_salida, e.fecha_creacion) < (:hasta::date + interval '1 day')")
-            params["hasta"] = fecha_hasta
+            fh = self._parse_date(fecha_hasta)
+            if isinstance(fh, str) and len(fh) == 10:
+                conds.append("COALESCE(e.fecha_salida, e.fecha_creacion) < (CAST(:hasta AS date) + interval '1 day')")
+            else:
+                conds.append("COALESCE(e.fecha_salida, e.fecha_creacion) <= CAST(:hasta AS timestamp)")
+            params["hasta"] = fh
         where = " AND ".join(conds)
+        order = self._order_by(order_by, {
+            "reciente": "e.fecha_creacion DESC, e.id_entrega DESC",
+            "fecha_desc": "e.fecha_creacion DESC, e.id_entrega DESC",
+            "fecha_asc": "e.fecha_creacion ASC, e.id_entrega ASC",
+        }, "e.fecha_creacion DESC, e.id_entrega DESC")
         froms = """
             FROM rida.entrega e
             LEFT JOIN rida.solicitud s ON s.id_solicitud = e.id_solicitud
@@ -777,8 +1364,7 @@ class AlmacenesService:
             LEFT JOIN shared.municipio m ON m.id = s.id_municipio
             LEFT JOIN shared.departamento dep ON dep.id = s.id_departamento
         """
-        page = "" if todos else " LIMIT :limit OFFSET :skip"
-        qp = {**params, "limit": limit, "skip": skip} if not todos else params
+        page, qp = self._page_params(params, limit, skip, todos)
         total = self._first(f"SELECT COUNT(*) AS total {froms} WHERE {where}", params) or {"total": 0}
         rows = self._all(f"""
             SELECT
@@ -805,10 +1391,23 @@ class AlmacenesService:
                      e.tipo, e.nro_orden, e.estado, e.estado_despacho, e.estado_nuevo, e.responsable,
                      e.transporte, e.placa, e.fecha_salida, e.fecha_despacho, e.fecha_entrega, e.observaciones,
                      e.observaciones_acta, s.etapa, s.id_municipio, m.nombre, s.id_departamento, dep.nombre
-            ORDER BY e.fecha_creacion DESC, e.id_entrega DESC
+            ORDER BY {order}
             {page}
         """, qp)
         return rows, int(total["total"] or 0)
+
+    def listar_actas_pecosa(self, id_entrega: int, usuario: dict) -> list:
+        self._obt_entrega_contexto(id_entrega, usuario)
+        return self._all(
+            """
+            SELECT ae.*, d.nombre_original AS documento_nombre, d.path_archivo AS documento_path, d.mime_type
+            FROM rida.acta_entrega ae
+            LEFT JOIN repositorio.documentos d ON d.id_documento = ae.id_documento
+            WHERE ae.id_entrega = :id
+            ORDER BY ae.id_acta_entrega DESC
+            """,
+            {"id": id_entrega},
+        )
 
     def obtener_pecosa(self, id_entrega: int, usuario: dict) -> dict:
         ent = self._obt_entrega_contexto(id_entrega, usuario)
@@ -884,6 +1483,11 @@ class AlmacenesService:
         if tipo not in ("ACTA_ENTREGA", "ACTA_ENTREGA_MUNICIPIO", "ACTA_DESCARGO", "ACTA_RECEPCION_UMEE"):
             raise Exception("Tipo de acta no válido")
         ent = self._obt_entrega_contexto(id_entrega, usuario)
+        if not self._puede_escribir_almacenes(usuario):
+            raise Exception("No autorizado para registrar actas")
+        row_ent = self._first("SELECT id_almacen FROM rida.entrega WHERE id_entrega=:id", {"id": id_entrega})
+        if row_ent and row_ent.get("id_almacen"):
+            self._get_almacen_or_404(int(row_ent["id_almacen"]), usuario, write=True)
         id_documento = self._valida_documento_repos(data.get("id_documento"))
         firmas = data.get("firmas") or []
         id_acta = self.db.execute(text("""
@@ -948,6 +1552,8 @@ class AlmacenesService:
         return {"id_acta_entrega": id_acta, "tipo": tipo, "id_entrega": id_entrega}
 
     def registrar_maquinaria(self, data: dict, usuario: dict) -> dict:
+        if not self._puede_escribir_almacenes(usuario):
+            raise Exception("No autorizado para registrar maquinaria")
         id_solicitud = data.get("id_solicitud")
         id_entrega = data.get("id_entrega")
         if not id_solicitud:
@@ -1009,6 +1615,15 @@ class AlmacenesService:
 
     def entregar_beneficiario(self, id_entrega: int, data: dict, usuario: dict) -> dict:
         ent = self._obt_entrega_contexto(id_entrega, usuario)
+        if not self._puede_escribir_almacenes(usuario):
+            raise Exception("No autorizado para registrar entregas a beneficiarios")
+        row_ent = self._first("SELECT id_almacen, estado, estado_despacho FROM rida.entrega WHERE id_entrega=:id", {"id": id_entrega})
+        if row_ent and row_ent.get("id_almacen"):
+            self._get_almacen_or_404(int(row_ent["id_almacen"]), usuario, write=True)
+        if (row_ent or {}).get("estado") == "CERRADA":
+            raise Exception("CONFLICTO: La PECOSA está cerrada; no se pueden registrar entregas")
+        if (row_ent or {}).get("estado_despacho") != "DESPACHADA":
+            raise Exception("La PECOSA debe estar DESPACHADA antes de entregar a beneficiarios")
         fam = data.get("id_familia")
         local_uuid = data.get("local_uuid")
         fuente = data.get("fuente") or "ONLINE"
@@ -1211,6 +1826,8 @@ class AlmacenesService:
         raise Exception("Debe existir id_entrega_beneficiario, local_uuid_entrega o id_entrega válido")
 
     def subir_evidencia(self, *, data: dict, contents: bytes, usuario: dict) -> dict:
+        if not self._puede_escribir_almacenes(usuario):
+            raise Exception("No autorizado para subir evidencias")
         tipo_evidencia = data.get("tipo_evidencia")
         if not tipo_evidencia:
             raise Exception("tipo_evidencia es obligatorio")
@@ -1235,7 +1852,10 @@ class AlmacenesService:
             local_uuid_entrega=data.get("local_uuid_entrega"),
             id_entrega=data.get("id_entrega"),
         )
-        self._obt_entrega_contexto(ctx["id_entrega"], usuario)
+        ent_ctx = self._obt_entrega_contexto(ctx["id_entrega"], usuario)
+        row_ent = self._first("SELECT id_almacen FROM rida.entrega WHERE id_entrega=:id", {"id": ctx["id_entrega"]})
+        if row_ent and row_ent.get("id_almacen"):
+            self._get_almacen_or_404(int(row_ent["id_almacen"]), usuario, write=True)
         hora_dispositivo = self._parse_dt(data.get("hora_dispositivo"))
         lat = data.get("lat")
         lon = data.get("lon")
@@ -1331,34 +1951,54 @@ class AlmacenesService:
 
     def listar_entregas_beneficiario(self, id_entrega: int, usuario: dict, *, limit: int = 100, skip: int = 0,
                                      todos: bool = False, q: Optional[str] = None,
-                                     evidencia: Optional[Literal["completa", "incompleta"]] = None):
+                                     evidencia: Optional[Literal["completa", "incompleta"]] = None,
+                                     id_familia: Optional[int] = None, fecha_desde: Optional[str] = None,
+                                     fecha_hasta: Optional[str] = None, order_by: Optional[str] = None):
         self._obt_entrega_contexto(id_entrega, usuario)
         where = ["v.id_entrega = :id_entrega"]
-        p = {"id_entrega": id_entrega}
+        p: dict[str, Any] = {"id_entrega": id_entrega}
         if q:
             where.append("""
                 (
                     LOWER(COALESCE(v.tipo_entrega,'')) LIKE LOWER(:q)
-                    OR LOWER(eb.ci_jefe_familia) LIKE LOWER(:q)
-                    OR LOWER(eb.nombre_jefe_familia) LIKE LOWER(:q)
+                    OR LOWER(COALESCE(eb.ci_jefe_familia,'')) LIKE LOWER(:q)
+                    OR LOWER(COALESCE(eb.nombre_jefe_familia,'')) LIKE LOWER(:q)
                     OR LOWER(COALESCE(eb.codigo_familia,'')) LIKE LOWER(:q)
-                    OR v.local_uuid::text = :q
+                    OR CAST(v.local_uuid AS TEXT) = :q_raw
                 )
             """)
             p["q"] = f"%{q}%"
+            p["q_raw"] = str(q)
         if evidencia == "completa":
             where.append("v.cumple_evidencia IS TRUE")
         elif evidencia == "incompleta":
             where.append("COALESCE(v.cumple_evidencia, FALSE) IS FALSE")
+        if id_familia:
+            where.append("eb.id_familia = :id_familia")
+            p["id_familia"] = id_familia
+        if fecha_desde:
+            where.append("eb.fecha_hora_entrega >= CAST(:fecha_desde AS timestamp)")
+            p["fecha_desde"] = self._parse_date(fecha_desde)
+        if fecha_hasta:
+            fh = self._parse_date(fecha_hasta)
+            if isinstance(fh, str) and len(fh) == 10:
+                where.append("eb.fecha_hora_entrega < (CAST(:fecha_hasta AS date) + interval '1 day')")
+            else:
+                where.append("eb.fecha_hora_entrega <= CAST(:fecha_hasta AS timestamp)")
+            p["fecha_hasta"] = fh
         w = " AND ".join(where)
+        order = self._order_by(order_by, {
+            "reciente": "eb.fecha_hora_entrega DESC NULLS LAST, eb.id_entrega_beneficiario DESC",
+            "fecha_desc": "eb.fecha_hora_entrega DESC NULLS LAST, eb.id_entrega_beneficiario DESC",
+            "fecha_asc": "eb.fecha_hora_entrega ASC NULLS LAST, eb.id_entrega_beneficiario ASC",
+        }, "eb.fecha_hora_entrega DESC NULLS LAST, eb.id_entrega_beneficiario DESC")
         total = self.db.execute(text(f"""
             SELECT COUNT(*) AS total
             FROM rida.v_entrega_evidencia_cumplimiento v
             JOIN rida.entrega_beneficiario eb ON eb.id_entrega_beneficiario = v.id_entrega_beneficiario
             WHERE {w}
         """), p).scalar() or 0
-        page = "" if todos else " LIMIT :limit OFFSET :skip"
-        qp = {**p, "limit": limit, "skip": skip} if not todos else p
+        page, qp = self._page_params(p, limit, skip, todos)
         rows = self._all(f"""
             SELECT
                 eb.*,
@@ -1369,12 +2009,14 @@ class AlmacenesService:
             FROM rida.v_entrega_evidencia_cumplimiento v
             JOIN rida.entrega_beneficiario eb ON eb.id_entrega_beneficiario = v.id_entrega_beneficiario
             WHERE {w}
-            ORDER BY eb.fecha_hora_entrega DESC NULLS LAST, eb.id_entrega_beneficiario DESC
+            ORDER BY {order}
             {page}
         """, qp)
-        return rows, total
+        return rows, int(total or 0)
 
     def sincronizar_entregas_lote(self, data: dict, usuario: dict) -> dict:
+        if not self._puede_escribir_almacenes(usuario):
+            raise Exception("No autorizado para sincronizar entregas")
         dispositivo = data.get("dispositivo_id")
         out = {"creados": 0, "existentes": 0, "evidencias_vinculadas": 0, "errores": []}
         for item in data.get("entregas", []):
@@ -1399,38 +2041,62 @@ class AlmacenesService:
         return out
 
     def pull_entregas_sync(self, usuario: dict, *, id_entrega: Optional[int] = None,
-                           dispositivo_id: Optional[str] = None, limit: int = 200, skip: int = 0,
+                           dispositivo_id: Optional[str] = None, id_almacen: Optional[int] = None,
+                           estado_despacho: Optional[str] = None, fecha_desde: Optional[str] = None,
+                           fecha_hasta: Optional[str] = None, limit: int = 200, skip: int = 0,
                            todos: bool = False):
-        where = ["e.tipo IN ('AYUDA_HUMANITARIA','INSUMOS_REHABILITACION')", "e.estado_despacho='DESPACHADA'"]
-        p = {}
+        where = ["e.tipo IN ('AYUDA_HUMANITARIA','INSUMOS_REHABILITACION')"]
+        p: dict[str, Any] = {}
+        usuario = usuario or {}
         if not self._es_admin(usuario):
             if usuario.get("id_municipio"):
-                where.append("(s.id_municipio=:um OR e.id_almacen IS NOT NULL)")
+                where.append("(s.id_municipio=:um OR a.id_municipio=:um)")
                 p["um"] = usuario["id_municipio"]
             elif usuario.get("id_departamento"):
-                where.append("s.id_departamento=:ud")
+                where.append("(s.id_departamento=:ud OR a.id_departamento=:ud)")
                 p["ud"] = usuario["id_departamento"]
+        if estado_despacho:
+            where.append("e.estado_despacho = :estado_despacho")
+            p["estado_despacho"] = estado_despacho
+        else:
+            where.append("e.estado_despacho='DESPACHADA'")
         if id_entrega:
             where.append("e.id_entrega=:id_entrega")
             p["id_entrega"] = id_entrega
+        if id_almacen:
+            self._get_almacen_or_404(id_almacen, usuario)
+            where.append("e.id_almacen=:id_almacen")
+            p["id_almacen"] = id_almacen
+        if fecha_desde:
+            where.append("COALESCE(e.fecha_despacho, e.fecha_creacion) >= CAST(:fecha_desde AS timestamp)")
+            p["fecha_desde"] = self._parse_date(fecha_desde)
+        if fecha_hasta:
+            fh = self._parse_date(fecha_hasta)
+            if isinstance(fh, str) and len(fh) == 10:
+                where.append("COALESCE(e.fecha_despacho, e.fecha_creacion) < (CAST(:fecha_hasta AS date) + interval '1 day')")
+            else:
+                where.append("COALESCE(e.fecha_despacho, e.fecha_creacion) <= CAST(:fecha_hasta AS timestamp)")
+            p["fecha_hasta"] = fh
         w = " AND ".join(where)
         total = self.db.execute(text(f"""
             SELECT COUNT(*) AS total
             FROM rida.entrega e
             LEFT JOIN rida.solicitud s ON s.id_solicitud=e.id_solicitud
+            LEFT JOIN rida.almacen a ON a.id_almacen=e.id_almacen
             WHERE {w}
         """), p).scalar() or 0
-        page = "" if todos else " LIMIT :limit OFFSET :skip"
-        qp = {**p, "limit": limit, "skip": skip} if not todos else p
+        page, qp = self._page_params(p, limit, skip, todos)
         rows = self._all(f"""
             SELECT
                 e.id_entrega, e.id_solicitud, e.tipo, e.nro_orden, e.estado, e.estado_despacho,
                 s.id_evento_rida, s.id_municipio, s.id_departamento,
-                COALESCE(SUM(GREATEST(ed.cantidad_despachada, ed.cantidad)-ed.cantidad_entregada_acumulada),0) AS pendiente_total,
+                COALESCE(SUM(GREATEST(ed.cantidad_despachada, ed.cantidad)-COALESCE(ed.cantidad_entregada_acumulada,0)),0) AS pendiente_total,
                 COUNT(DISTINCT eb.id_entrega_beneficiario) AS entregas_familia,
-                COUNT(DISTINCT ev.id_entrega_evidencia) AS evidencias
+                COUNT(DISTINCT ev.id_entrega_evidencia) AS evidencias,
+                :dispositivo_id AS dispositivo_id
             FROM rida.entrega e
             LEFT JOIN rida.solicitud s ON s.id_solicitud=e.id_solicitud
+            LEFT JOIN rida.almacen a ON a.id_almacen=e.id_almacen
             LEFT JOIN rida.entrega_detalle ed ON ed.id_entrega=e.id_entrega
             LEFT JOIN rida.entrega_beneficiario eb ON eb.id_entrega=e.id_entrega
             LEFT JOIN rida.entrega_evidencia ev ON ev.id_entrega=e.id_entrega
@@ -1439,24 +2105,47 @@ class AlmacenesService:
                      s.id_evento_rida, s.id_municipio, s.id_departamento
             ORDER BY e.fecha_despacho DESC NULLS LAST, e.id_entrega DESC
             {page}
-        """, qp)
-        return rows, total
+        """, {**qp, "dispositivo_id": dispositivo_id})
+        return rows, int(total or 0)
 
-    def pendiente_entregar(self, id_entrega: int) -> list:
+    def pendiente_entregar(self, id_entrega: int) -> dict:
         sql = text("""
-        SELECT ed.id_articulo, a.nombre, ed.lote, ed.fecha_vencimiento, COALESCE(ed.cantidad_despachada,ed.cantidad) as despachado, COALESCE(ed.cantidad_entregada_acumulada,0) as entregado_acumulado, (COALESCE(ed.cantidad_despachada,ed.cantidad)-COALESCE(ed.cantidad_entregada_acumulada,0)) as pendiente
+        SELECT ed.id_articulo, a.nombre, ed.lote, ed.fecha_vencimiento,
+               COALESCE(ed.cantidad_despachada,ed.cantidad) as despachado,
+               COALESCE(ed.cantidad_entregada_acumulada,0) as entregado_acumulado,
+               (COALESCE(ed.cantidad_despachada,ed.cantidad)-COALESCE(ed.cantidad_entregada_acumulada,0)) as pendiente
         FROM rida.entrega_detalle ed
         LEFT JOIN rida.cat_articulo a ON a.id_articulo=ed.id_articulo
         WHERE ed.id_entrega=:id AND (COALESCE(ed.cantidad_despachada,ed.cantidad)-COALESCE(ed.cantidad_entregada_acumulada,0)) > 0
         ORDER BY a.nombre
         """)
-        rows = self.db.execute(sql, {"id": id_entrega}).mappings().all()
-        return [dict(r) for r in rows]
+        rows = [dict(r) for r in self.db.execute(sql, {"id": id_entrega}).mappings().all()]
+        familias = self._all("""
+            SELECT eb.id_familia, eb.codigo_familia, eb.ci_jefe_familia, eb.nombre_jefe_familia
+            FROM rida.entrega_beneficiario eb
+            WHERE eb.id_entrega = :id
+            ORDER BY eb.id_entrega_beneficiario DESC
+        """, {"id": id_entrega})
+        for f in familias:
+            f["articulos_pendientes"] = [
+                {"id_articulo": r.get("id_articulo"), "nombre": r.get("nombre"), "lote": r.get("lote"), "pendiente": r.get("pendiente")}
+                for r in rows
+            ]
+        return {
+            "id_entrega": id_entrega,
+            "total_pendiente": float(sum(float(r.get("pendiente") or 0) for r in rows)),
+            "detalle_pendiente": rows,
+            "familias": familias,
+        }
 
     def cerrar_pecosa(self, id_entrega: int, usuario: dict) -> dict:
         if not self._es_videci_nacional(usuario):
             raise Exception("Solo VIDECI nacional puede cerrar la PECOSA")
         ent = self._obt_entrega_contexto(id_entrega, usuario)
+        if ent.get("estado") == "CERRADA":
+            raise Exception("CONFLICTO: La PECOSA ya está cerrada")
+        if ent.get("estado_despacho") != "DESPACHADA":
+            raise Exception("La PECOSA debe estar DESPACHADA antes de cerrar")
         if ent.get("tipo") == "AYUDA_HUMANITARIA":
             entregas = self._all(
                 """
@@ -1472,39 +2161,367 @@ class AlmacenesService:
             faltan = [r["id_entrega_beneficiario"] for r in entregas if not r["cumple_evidencia"]]
             if faltan:
                 raise Exception(f"Faltan fotos de entrega/identificación con GPS en: {faltan}")
-        row = self.db.execute(text("UPDATE rida.entrega SET estado='CERRADA' WHERE id_entrega=:id RETURNING *"), {"id": id_entrega}).mappings().first()
+        row = self.db.execute(text("UPDATE rida.entrega SET estado='CERRADA' WHERE id_entrega=:id AND estado<>'CERRADA' RETURNING *"), {"id": id_entrega}).mappings().first()
+        if not row:
+            raise Exception("CONFLICTO: La PECOSA ya está cerrada")
         self.db.commit()
-        return dict(row) if row else None
+        return dict(row)
 
-    def listar_stock(self, id_almacen: int, limit: int = 100, skip: int = 0, todos: bool = False,
-                     q: Optional[str] = None, id_articulo: Optional[int] = None) -> tuple[list, int]:
+    def listar_stock(self, id_almacen: int, usuario: dict, *, limit: int = 100, skip: int = 0, todos: bool = False,
+                     q: Optional[str] = None, id_articulo: Optional[int] = None, lote: Optional[str] = None,
+                     fecha_vencimiento_desde: Optional[str] = None, fecha_vencimiento_hasta: Optional[str] = None,
+                     stock_bajo: Optional[bool] = None, con_stock: Optional[bool] = None,
+                     order_by: Optional[str] = None) -> tuple[list, int]:
+        self._get_almacen_or_404(id_almacen, usuario)
         where = ["s.id_almacen = :id"]
-        p = {"id": id_almacen}
+        p: dict[str, Any] = {"id": id_almacen}
         if id_articulo:
             where.append("s.id_articulo = :id_articulo")
             p["id_articulo"] = id_articulo
+        if lote:
+            where.append("LOWER(COALESCE(s.lote,'')) LIKE LOWER(:lote)")
+            p["lote"] = f"%{lote}%"
         if q:
-            where.append("(LOWER(a.nombre) LIKE LOWER(:q) OR LOWER(COALESCE(s.lote,'')) LIKE LOWER(:q))")
+            where.append("(LOWER(a.nombre) LIKE LOWER(:q) OR LOWER(COALESCE(s.lote,'')) LIKE LOWER(:q) OR CAST(s.id_articulo AS TEXT) LIKE :q_raw)")
             p["q"] = f"%{q}%"
+            p["q_raw"] = f"%{q}%"
+        if fecha_vencimiento_desde:
+            where.append("s.fecha_vencimiento >= CAST(:fv_desde AS date)")
+            p["fv_desde"] = self._parse_date(fecha_vencimiento_desde)
+        if fecha_vencimiento_hasta:
+            where.append("s.fecha_vencimiento <= CAST(:fv_hasta AS date)")
+            p["fv_hasta"] = self._parse_date(fecha_vencimiento_hasta)
+        if stock_bajo is True:
+            where.append("s.stock_minimo IS NOT NULL AND s.cantidad_disponible <= s.stock_minimo")
+        if con_stock is True:
+            where.append("s.cantidad_disponible > 0")
+        elif con_stock is False:
+            where.append("s.cantidad_disponible <= 0")
         w = " AND ".join(where)
+        order = self._order_by(order_by, {
+            "articulo_asc": "a.nombre ASC, s.fecha_vencimiento NULLS LAST, s.id_stock ASC",
+            "articulo_desc": "a.nombre DESC, s.fecha_vencimiento NULLS LAST, s.id_stock DESC",
+            "cantidad_desc": "s.cantidad_disponible DESC, a.nombre ASC",
+            "cantidad_asc": "s.cantidad_disponible ASC, a.nombre ASC",
+            "vencimiento_asc": "s.fecha_vencimiento ASC NULLS LAST, a.nombre ASC",
+            "vencimiento_desc": "s.fecha_vencimiento DESC NULLS LAST, a.nombre ASC",
+            "reciente": "s.fecha_ultima_actualizacion DESC, s.id_stock DESC",
+        }, "a.nombre ASC, s.fecha_vencimiento NULLS LAST, s.id_stock ASC")
         total = self.db.execute(text(f"SELECT COUNT(*) FROM rida.almacen_stock s LEFT JOIN rida.cat_articulo a ON a.id_articulo=s.id_articulo WHERE {w}"), p).scalar() or 0
-        page = "" if todos else " LIMIT :limit OFFSET :skip"
-        qp = {**p, "limit": limit, "skip": skip} if not todos else p
+        page, qp = self._page_params(p, limit, skip, todos)
         sql = f"""
-        SELECT s.*, a.nombre as articulo_nombre, a.unidad_de_medida
+        SELECT s.*, a.nombre as articulo_nombre, a.unidad_de_medida,
+               a.peso_unitario_kg, a.volumen_unitario_m3,
+               COALESCE(s.cantidad_disponible * a.peso_unitario_kg, 0) AS peso_total_kg,
+               COALESCE(s.cantidad_disponible * a.volumen_unitario_m3, 0) AS volumen_total_m3,
+               (s.stock_minimo IS NOT NULL AND s.cantidad_disponible <= s.stock_minimo) AS es_stock_bajo
         FROM rida.almacen_stock s
         LEFT JOIN rida.cat_articulo a ON a.id_articulo=s.id_articulo
         WHERE {w}
-        ORDER BY a.nombre, s.fecha_vencimiento NULLS LAST {page}
+        ORDER BY {order} {page}
         """
         rows = self.db.execute(text(sql), qp).mappings().all()
-        return [dict(r) for r in rows], total
+        data = []
+        for r in rows:
+            d = dict(r)
+            d["nombre_articulo"] = d.get("articulo_nombre")
+            d["unidad"] = d.get("unidad_de_medida")
+            d["articulo"] = d.get("articulo_nombre")
+            data.append(d)
+        return data, int(total)
 
-    def listar_kardex(self, id_almacen: int, limit: int = 100, skip: int = 0, todos: bool = False,
+    def _enrich_kardex_row(self, d: dict) -> dict:
+        d["fecha"] = d.get("fecha_movimiento")
+        d["nombre_articulo"] = d.get("articulo_nombre")
+        d["articulo"] = d.get("articulo_nombre")
+        d["unidad"] = d.get("unidad_de_medida")
+        d["cantidad"] = d.get("cantidad_abs")
+        d["observaciones"] = d.get("observacion")
+        d["nro_orden"] = d.get("nro_documento")
+        d["motivo"] = d.get("motivo_ref") or d.get("observacion")
+        return d
+
+    # === REPORTES / DASHBOARD ===
+    def reportes_resumen(self, usuario: dict, *, id_departamento: Optional[int] = None,
+                         id_municipio: Optional[int] = None, id_almacen: Optional[int] = None) -> dict:
+        usuario = usuario or {}
+        alm_where = ["1=1"]
+        p: dict[str, Any] = {}
+        if not self._es_admin(usuario):
+            if usuario.get("id_municipio"):
+                alm_where.append("a.id_municipio=:u_mun"); p["u_mun"] = usuario["id_municipio"]
+            elif usuario.get("id_departamento"):
+                alm_where.append("a.id_departamento=:u_dep"); p["u_dep"] = usuario["id_departamento"]
+        if id_departamento:
+            alm_where.append("a.id_departamento=:id_departamento"); p["id_departamento"] = id_departamento
+        if id_municipio:
+            alm_where.append("a.id_municipio=:id_municipio"); p["id_municipio"] = id_municipio
+        if id_almacen:
+            self._get_almacen_or_404(id_almacen, usuario)
+            alm_where.append("a.id_almacen=:id_almacen"); p["id_almacen"] = id_almacen
+        aw = " AND ".join(alm_where)
+
+        almacenes = self._first(f"""
+            SELECT COUNT(*) AS total,
+                   COUNT(*) FILTER (WHERE a.estado='ACTIVO') AS activos,
+                   COUNT(*) FILTER (WHERE a.estado='INACTIVO') AS inactivos
+            FROM rida.almacen a WHERE {aw}
+        """, p) or {}
+
+        stock = self._first(f"""
+            SELECT COUNT(*) AS items,
+                   COALESCE(SUM(s.cantidad_disponible),0) AS cantidad_total,
+                   COALESCE(SUM(s.cantidad_disponible * COALESCE(ar.peso_unitario_kg,0)),0) AS peso_total_kg,
+                   COALESCE(SUM(s.cantidad_disponible * COALESCE(ar.volumen_unitario_m3,0)),0) AS volumen_total_m3,
+                   COUNT(*) FILTER (WHERE s.stock_minimo IS NOT NULL AND s.cantidad_disponible <= s.stock_minimo) AS stock_bajo
+            FROM rida.almacen_stock s
+            JOIN rida.almacen a ON a.id_almacen=s.id_almacen
+            LEFT JOIN rida.cat_articulo ar ON ar.id_articulo=s.id_articulo
+            WHERE {aw}
+        """, p) or {}
+
+        movs = self._first(f"""
+            SELECT
+              COUNT(*) FILTER (WHERE m.tipo_movimiento='ENTRADA') AS entradas,
+              COUNT(*) FILTER (WHERE m.tipo_movimiento='SALIDA') AS salidas,
+              COUNT(*) FILTER (WHERE m.tipo_movimiento='AJUSTE') AS ajustes,
+              COUNT(*) AS total
+            FROM rida.almacen_movimiento m
+            JOIN rida.almacen a ON a.id_almacen=m.id_almacen
+            WHERE {aw}
+        """, p) or {}
+
+        pecosas = self._first(f"""
+            SELECT COUNT(*) AS total,
+                   COUNT(*) FILTER (WHERE e.estado_despacho='GENERADA') AS generadas,
+                   COUNT(*) FILTER (WHERE e.estado_despacho='DESPACHADA') AS despachadas,
+                   COUNT(*) FILTER (WHERE e.estado='CERRADA') AS cerradas
+            FROM rida.entrega e
+            JOIN rida.almacen a ON a.id_almacen=e.id_almacen
+            WHERE {aw}
+        """, p) or {}
+
+        donaciones = self._first(f"""
+            SELECT COUNT(DISTINCT ne.id_entrada) AS entradas_donacion,
+                   COUNT(DISTINCT ne.id_proveedor) AS donantes,
+                   COUNT(DISTINCT ne.id_evento_rida) AS eventos,
+                   COALESCE(SUM(ned.cantidad),0) AS cantidad_total,
+                   COALESCE(SUM(ned.peso_total_kg),0) AS peso_total_kg,
+                   COALESCE(SUM(ned.volumen_total_m3),0) AS volumen_total_m3,
+                   COALESCE(SUM(ned.valor_total_bs),0) AS valor_total_bs
+            FROM rida.almacen_entrada ne
+            JOIN rida.almacen a ON a.id_almacen=ne.id_almacen
+            LEFT JOIN rida.almacen_entrada_detalle ned ON ned.id_entrada=ne.id_entrada
+            WHERE {aw} AND ne.tipo='DONACION'
+        """, p) or {}
+
+        return {
+            "almacenes": almacenes,
+            "stock": stock,
+            "movimientos": movs,
+            "pecosas": pecosas,
+            "donaciones": donaciones,
+        }
+
+    def reportes_donaciones(self, usuario: dict, *, id_departamento: Optional[int] = None,
+                            id_municipio: Optional[int] = None, id_almacen: Optional[int] = None,
+                            id_evento_rida: Optional[int] = None, id_proveedor: Optional[int] = None,
+                            fecha_desde: Optional[str] = None, fecha_hasta: Optional[str] = None,
+                            q: Optional[str] = None, group_by: str = "donante",
+                            limit: int = 100, skip: int = 0, todos: bool = False):
+        usuario = usuario or {}
+        where = ["ne.tipo = 'DONACION'"]
+        p: dict[str, Any] = {}
+        if not self._es_admin(usuario):
+            if usuario.get("id_municipio"):
+                where.append("a.id_municipio=:u_mun"); p["u_mun"] = usuario["id_municipio"]
+            elif usuario.get("id_departamento"):
+                where.append("a.id_departamento=:u_dep"); p["u_dep"] = usuario["id_departamento"]
+        if id_departamento:
+            where.append("a.id_departamento=:id_departamento"); p["id_departamento"] = id_departamento
+        if id_municipio:
+            where.append("a.id_municipio=:id_municipio"); p["id_municipio"] = id_municipio
+        if id_almacen:
+            self._get_almacen_or_404(id_almacen, usuario)
+            where.append("ne.id_almacen=:id_almacen"); p["id_almacen"] = id_almacen
+        if id_evento_rida:
+            where.append("ne.id_evento_rida=:id_evento_rida"); p["id_evento_rida"] = id_evento_rida
+        if id_proveedor:
+            where.append("ne.id_proveedor=:id_proveedor"); p["id_proveedor"] = id_proveedor
+        if fecha_desde:
+            where.append("ne.fecha_entrada >= CAST(:fd AS date)"); p["fd"] = self._parse_date(fecha_desde)
+        if fecha_hasta:
+            where.append("ne.fecha_entrada <= CAST(:fh AS date)"); p["fh"] = self._parse_date(fecha_hasta)
+        if q:
+            where.append("""(LOWER(COALESCE(p.nombre, ne.proveedor_donante,'')) LIKE LOWER(:q)
+                OR LOWER(COALESCE(ne.nro_nea,'')) LIKE LOWER(:q)
+                OR LOWER(COALESCE(ar.nombre,'')) LIKE LOWER(:q))""")
+            p["q"] = f"%{q}%"
+        w = " AND ".join(where)
+
+        group_map = {
+            "donante": {
+                "select": "ne.id_proveedor, COALESCE(p.nombre, ne.proveedor_donante, 'SIN DONANTE') AS donante, p.tipo_donante, p.sigla",
+                "group": "ne.id_proveedor, COALESCE(p.nombre, ne.proveedor_donante, 'SIN DONANTE'), p.tipo_donante, p.sigla",
+                "order": "peso_total_kg DESC NULLS LAST, cantidad_total DESC, donante ASC",
+            },
+            "evento": {
+                "select": "ne.id_evento_rida, ed.fecha_evento, ev.id_edan",
+                "group": "ne.id_evento_rida, ed.fecha_evento, ev.id_edan",
+                "order": "ed.fecha_evento DESC NULLS LAST, cantidad_total DESC",
+            },
+            "almacen": {
+                "select": "ne.id_almacen, a.nombre AS almacen_nombre, a.nivel, a.id_municipio, a.id_departamento",
+                "group": "ne.id_almacen, a.nombre, a.nivel, a.id_municipio, a.id_departamento",
+                "order": "cantidad_total DESC, almacen_nombre ASC",
+            },
+            "articulo": {
+                "select": "ned.id_articulo, ar.nombre AS articulo_nombre, COALESCE(ned.unidad_de_medida, ar.unidad_de_medida) AS unidad_de_medida",
+                "group": "ned.id_articulo, ar.nombre, COALESCE(ned.unidad_de_medida, ar.unidad_de_medida)",
+                "order": "cantidad_total DESC, articulo_nombre ASC",
+            },
+            "detalle": {
+                "select": """ne.id_entrada, ne.nro_nea, ne.fecha_entrada, ne.id_almacen, a.nombre AS almacen_nombre,
+                             ne.id_evento_rida, ed.fecha_evento, ne.id_proveedor, COALESCE(p.nombre, ne.proveedor_donante) AS donante,
+                             p.tipo_donante, ned.id_articulo, ar.nombre AS articulo_nombre,
+                             COALESCE(ned.unidad_de_medida, ar.unidad_de_medida) AS unidad_de_medida""",
+                "group": """ne.id_entrada, ne.nro_nea, ne.fecha_entrada, ne.id_almacen, a.nombre,
+                            ne.id_evento_rida, ed.fecha_evento, ne.id_proveedor, COALESCE(p.nombre, ne.proveedor_donante),
+                            p.tipo_donante, ned.id_articulo, ar.nombre, COALESCE(ned.unidad_de_medida, ar.unidad_de_medida)""",
+                "order": "ne.fecha_entrada DESC, ne.id_entrada DESC, ar.nombre ASC",
+            },
+        }
+        g = group_map.get(group_by, group_map["donante"])
+        base = f"""
+            FROM rida.almacen_entrada ne
+            JOIN rida.almacen a ON a.id_almacen=ne.id_almacen
+            LEFT JOIN rida.proveedor p ON p.id_proveedor=ne.id_proveedor
+            LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida=ne.id_evento_rida
+            LEFT JOIN edan.edan ed ON ed.id_edan = ev.id_edan
+            LEFT JOIN rida.almacen_entrada_detalle ned ON ned.id_entrada=ne.id_entrada
+            LEFT JOIN rida.cat_articulo ar ON ar.id_articulo=ned.id_articulo
+            WHERE {w}
+            GROUP BY {g['group']}
+        """
+        total = self._first(f"SELECT COUNT(*) AS total FROM (SELECT 1 {base}) t", p) or {"total": 0}
+        page, qp = self._page_params(p, limit, skip, todos)
+        rows = self._all(f"""
+            SELECT {g['select']},
+                   COUNT(DISTINCT ne.id_entrada) AS entradas,
+                   COALESCE(SUM(ned.cantidad),0) AS cantidad_total,
+                   COALESCE(SUM(ned.peso_total_kg),0) AS peso_total_kg,
+                   COALESCE(SUM(ned.volumen_total_m3),0) AS volumen_total_m3,
+                   COALESCE(SUM(ned.valor_total_bs),0) AS valor_total_bs
+            {base}
+            ORDER BY {g['order']}
+            {page}
+        """, qp)
+        return rows, int(total["total"] or 0)
+
+    def reportes_stock_por_articulo(self, usuario: dict, *, id_almacen: Optional[int] = None,
+                                    id_departamento: Optional[int] = None, id_municipio: Optional[int] = None,
+                                    q: Optional[str] = None, stock_bajo: Optional[bool] = None,
+                                    limit: int = 100, skip: int = 0, todos: bool = False):
+        usuario = usuario or {}
+        where = ["1=1"]
+        p: dict[str, Any] = {}
+        if not self._es_admin(usuario):
+            if usuario.get("id_municipio"):
+                where.append("a.id_municipio=:u_mun"); p["u_mun"] = usuario["id_municipio"]
+            elif usuario.get("id_departamento"):
+                where.append("a.id_departamento=:u_dep"); p["u_dep"] = usuario["id_departamento"]
+        if id_almacen:
+            self._get_almacen_or_404(id_almacen, usuario)
+            where.append("s.id_almacen=:id_almacen"); p["id_almacen"] = id_almacen
+        if id_departamento:
+            where.append("a.id_departamento=:id_departamento"); p["id_departamento"] = id_departamento
+        if id_municipio:
+            where.append("a.id_municipio=:id_municipio"); p["id_municipio"] = id_municipio
+        if q:
+            where.append("LOWER(COALESCE(ar.nombre,'')) LIKE LOWER(:q)"); p["q"] = f"%{q}%"
+        w = " AND ".join(where)
+        having = ""
+        if stock_bajo is True:
+            having = "HAVING COALESCE(SUM(s.cantidad_disponible),0) <= COALESCE(MAX(s.stock_minimo),0) AND MAX(s.stock_minimo) IS NOT NULL"
+        base = f"""
+            FROM rida.almacen_stock s
+            JOIN rida.almacen a ON a.id_almacen=s.id_almacen
+            LEFT JOIN rida.cat_articulo ar ON ar.id_articulo=s.id_articulo
+            WHERE {w}
+            GROUP BY s.id_articulo, ar.nombre, ar.unidad_de_medida, ar.peso_unitario_kg, ar.volumen_unitario_m3
+            {having}
+        """
+        total = self._first(f"SELECT COUNT(*) AS total FROM (SELECT s.id_articulo {base}) t", p) or {"total": 0}
+        page, qp = self._page_params(p, limit, skip, todos)
+        rows = self._all(f"""
+            SELECT s.id_articulo, ar.nombre AS articulo_nombre, ar.unidad_de_medida,
+                   COALESCE(SUM(s.cantidad_disponible),0) AS cantidad_disponible,
+                   COUNT(DISTINCT s.id_almacen) AS almacenes,
+                   MAX(s.stock_minimo) AS stock_minimo_ref,
+                   ar.peso_unitario_kg,
+                   ar.volumen_unitario_m3,
+                   COALESCE(SUM(s.cantidad_disponible * COALESCE(ar.peso_unitario_kg,0)),0) AS peso_total_kg,
+                   COALESCE(SUM(s.cantidad_disponible * COALESCE(ar.volumen_unitario_m3,0)),0) AS volumen_total_m3
+            {base}
+            ORDER BY volumen_total_m3 DESC NULLS LAST, cantidad_disponible DESC, ar.nombre ASC
+            {page}
+        """, qp)
+        return rows, int(total["total"] or 0)
+
+    def reportes_movimientos(self, usuario: dict, *, id_almacen: Optional[int] = None,
+                             fecha_desde: Optional[str] = None, fecha_hasta: Optional[str] = None,
+                             id_departamento: Optional[int] = None, id_municipio: Optional[int] = None):
+        usuario = usuario or {}
+        where = ["1=1"]
+        p: dict[str, Any] = {}
+        if not self._es_admin(usuario):
+            if usuario.get("id_municipio"):
+                where.append("a.id_municipio=:u_mun"); p["u_mun"] = usuario["id_municipio"]
+            elif usuario.get("id_departamento"):
+                where.append("a.id_departamento=:u_dep"); p["u_dep"] = usuario["id_departamento"]
+        if id_almacen:
+            self._get_almacen_or_404(id_almacen, usuario)
+            where.append("m.id_almacen=:id_almacen"); p["id_almacen"] = id_almacen
+        if id_departamento:
+            where.append("a.id_departamento=:id_departamento"); p["id_departamento"] = id_departamento
+        if id_municipio:
+            where.append("a.id_municipio=:id_municipio"); p["id_municipio"] = id_municipio
+        if fecha_desde:
+            where.append("m.fecha_movimiento >= CAST(:fd AS timestamp)"); p["fd"] = self._parse_date(fecha_desde)
+        if fecha_hasta:
+            fh = self._parse_date(fecha_hasta)
+            if isinstance(fh, str) and len(fh) == 10:
+                where.append("m.fecha_movimiento < (CAST(:fh AS date) + interval '1 day')")
+            else:
+                where.append("m.fecha_movimiento <= CAST(:fh AS timestamp)")
+            p["fh"] = fh
+        w = " AND ".join(where)
+        rows = self._all(f"""
+            SELECT date_trunc('day', m.fecha_movimiento)::date AS fecha,
+                   COUNT(*) FILTER (WHERE m.tipo_movimiento='ENTRADA') AS entradas,
+                   COUNT(*) FILTER (WHERE m.tipo_movimiento='SALIDA') AS salidas,
+                   COUNT(*) FILTER (WHERE m.tipo_movimiento='AJUSTE') AS ajustes,
+                   COALESCE(SUM(m.cantidad_abs) FILTER (WHERE m.tipo_movimiento='ENTRADA'),0) AS cantidad_entradas,
+                   COALESCE(SUM(m.cantidad_abs) FILTER (WHERE m.tipo_movimiento='SALIDA'),0) AS cantidad_salidas
+            FROM rida.almacen_movimiento m
+            JOIN rida.almacen a ON a.id_almacen=m.id_almacen
+            WHERE {w}
+            GROUP BY 1
+            ORDER BY 1 DESC
+            LIMIT 366
+        """, p)
+        return rows
+
+    def listar_kardex(self, id_almacen: int, usuario: dict, *, limit: int = 100, skip: int = 0, todos: bool = False,
                       id_articulo: Optional[int] = None, tipo_movimiento: Optional[str] = None,
-                      referencia_tipo: Optional[str] = None, fecha_desde: Optional[str] = None, fecha_hasta: Optional[str] = None) -> tuple[list, int]:
+                      referencia_tipo: Optional[str] = None, fecha_desde: Optional[str] = None, fecha_hasta: Optional[str] = None,
+                      q: Optional[str] = None, lote: Optional[str] = None, nro_documento: Optional[str] = None,
+                      nro_orden: Optional[str] = None, referencia_id: Optional[int] = None, id_usuario: Optional[int] = None,
+                      cantidad_min: Optional[float] = None, cantidad_max: Optional[float] = None,
+                      order_by: Optional[str] = None, incluir_saldo: bool = False) -> tuple[list, int]:
+        self._get_almacen_or_404(id_almacen, usuario)
         where = ["m.id_almacen = :id"]
-        p = {"id": id_almacen}
+        p: dict[str, Any] = {"id": id_almacen}
         if id_articulo:
             where.append("m.id_articulo = :id_articulo")
             p["id_articulo"] = id_articulo
@@ -1514,22 +2531,104 @@ class AlmacenesService:
         if referencia_tipo:
             where.append("m.referencia_tipo = :referencia_tipo")
             p["referencia_tipo"] = referencia_tipo
+        if referencia_id is not None:
+            where.append("m.referencia_id = :referencia_id")
+            p["referencia_id"] = referencia_id
+        if id_usuario is not None:
+            where.append("m.id_usuario = :id_usuario_f")
+            p["id_usuario_f"] = id_usuario
+        if lote:
+            where.append("LOWER(COALESCE(m.lote,'')) LIKE LOWER(:lote)")
+            p["lote"] = f"%{lote}%"
+        nro_doc = nro_documento or nro_orden
+        if nro_doc:
+            where.append("LOWER(COALESCE(m.nro_documento,'')) LIKE LOWER(:nro_documento)")
+            p["nro_documento"] = f"%{nro_doc}%"
+        if cantidad_min is not None:
+            where.append("m.cantidad_abs >= :cantidad_min")
+            p["cantidad_min"] = cantidad_min
+        if cantidad_max is not None:
+            where.append("m.cantidad_abs <= :cantidad_max")
+            p["cantidad_max"] = cantidad_max
         if fecha_desde:
-            where.append("m.fecha_movimiento >= :fecha_desde::date")
-            p["fecha_desde"] = fecha_desde
+            try:
+                fd = self._parse_date(fecha_desde)
+                where.append("m.fecha_movimiento >= CAST(:fecha_desde AS timestamp)")
+                p["fecha_desde"] = fd
+            except Exception:
+                raise Exception("fecha_desde inválida; use ISO YYYY-MM-DD o YYYY-MM-DDTHH:MM:SS")
         if fecha_hasta:
-            where.append("m.fecha_movimiento < (:fecha_hasta::date + interval '1 day')")
-            p["fecha_hasta"] = fecha_hasta
+            try:
+                fh = self._parse_date(fecha_hasta)
+            except Exception:
+                raise Exception("fecha_hasta inválida; use ISO YYYY-MM-DD o YYYY-MM-DDTHH:MM:SS")
+            # Si viene solo fecha YYYY-MM-DD, incluir todo el día
+            if isinstance(fh, str) and len(fh) == 10:
+                where.append("m.fecha_movimiento < (CAST(:fecha_hasta AS date) + interval '1 day')")
+            else:
+                where.append("m.fecha_movimiento <= CAST(:fecha_hasta AS timestamp)")
+            p["fecha_hasta"] = fh
+        if q:
+            where.append("""(
+                LOWER(COALESCE(a.nombre,'')) LIKE LOWER(:q)
+                OR LOWER(COALESCE(m.nro_documento,'')) LIKE LOWER(:q)
+                OR LOWER(COALESCE(m.lote,'')) LIKE LOWER(:q)
+                OR LOWER(COALESCE(m.observacion,'')) LIKE LOWER(:q)
+                OR CAST(m.id_movimiento AS TEXT) LIKE :q_raw
+            )""")
+            p["q"] = f"%{q}%"
+            p["q_raw"] = f"%{q}%"
         w = " AND ".join(where)
-        total = self.db.execute(text(f"SELECT COUNT(*) FROM rida.almacen_movimiento m WHERE {w}"), p).scalar() or 0
-        page = "" if todos else " LIMIT :limit OFFSET :skip"
-        qp = {**p, "limit": limit, "skip": skip} if not todos else p
+        order = self._order_by(order_by, {
+            "fecha_desc": "m.fecha_movimiento DESC, m.id_movimiento DESC",
+            "fecha_asc": "m.fecha_movimiento ASC, m.id_movimiento ASC",
+            "articulo_asc": "a.nombre ASC, m.fecha_movimiento DESC, m.id_movimiento DESC",
+            "articulo_desc": "a.nombre DESC, m.fecha_movimiento DESC, m.id_movimiento DESC",
+            "cantidad_desc": "m.cantidad_abs DESC, m.fecha_movimiento DESC",
+            "cantidad_asc": "m.cantidad_abs ASC, m.fecha_movimiento DESC",
+        }, "m.fecha_movimiento DESC, m.id_movimiento DESC")
+
+        total = self.db.execute(text(f"""
+            SELECT COUNT(*)
+            FROM rida.almacen_movimiento m
+            LEFT JOIN rida.cat_articulo a ON a.id_articulo=m.id_articulo
+            WHERE {w}
+        """), p).scalar() or 0
+
+        page, qp = self._page_params(p, limit, skip, todos)
+
+        saldo_select = ""
+        saldo_join = ""
+        if incluir_saldo:
+            saldo_select = """,
+               sal.saldo_resultante"""
+            saldo_join = """
+        LEFT JOIN (
+            SELECT id_movimiento,
+                   SUM(cantidad_signed) OVER (
+                       PARTITION BY id_almacen, id_articulo
+                       ORDER BY fecha_movimiento ASC, id_movimiento ASC
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                   ) AS saldo_resultante
+            FROM rida.almacen_movimiento
+            WHERE id_almacen = :id
+        ) sal ON sal.id_movimiento = m.id_movimiento"""
+
         sql = f"""
-        SELECT m.*, a.nombre as articulo_nombre, a.unidad_de_medida
+        SELECT m.*, a.nombre as articulo_nombre, a.unidad_de_medida,
+               a.peso_unitario_kg, a.volumen_unitario_m3,
+               (m.cantidad_abs * COALESCE(a.peso_unitario_kg,0)) AS peso_total_kg,
+               (m.cantidad_abs * COALESCE(a.volumen_unitario_m3,0)) AS volumen_total_m3,
+               COALESCE(ne.observaciones, e.observaciones, m.observacion) AS motivo_ref
+               {saldo_select}
         FROM rida.almacen_movimiento m
         LEFT JOIN rida.cat_articulo a ON a.id_articulo=m.id_articulo
+        LEFT JOIN rida.almacen_entrada ne ON m.referencia_tipo='NEA' AND ne.id_entrada = m.referencia_id
+        LEFT JOIN rida.entrega e ON m.referencia_tipo='PECOSA' AND e.id_entrega = m.referencia_id
+        {saldo_join}
         WHERE {w}
-        ORDER BY m.fecha_movimiento DESC, m.id_movimiento DESC {page}
+        ORDER BY {order} {page}
         """
         rows = self.db.execute(text(sql), qp).mappings().all()
-        return [dict(r) for r in rows], total
+        data = [self._enrich_kardex_row(dict(r)) for r in rows]
+        return data, int(total)
