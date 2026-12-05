@@ -331,11 +331,13 @@ def cobertura_necesidades_rida(
     id_solicitud: int = Query(None),
     id_municipio: int = Query(None),
     id_departamento: int = Query(None),
+    id_almacen: int = Query(None, description="Limitar stock a un almacén concreto"),
+    desglosar_prioridad: bool = Query(False, description="Añadir línea por prioridad (1 alta/2 media/3 baja)"),
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
     try:
-        data = _svc(db).cobertura_necesidades_rida({"id_evento_rida": id_evento_rida, "id_solicitud": id_solicitud, "id_municipio": id_municipio, "id_departamento": id_departamento}, user)
+        data = _svc(db).cobertura_necesidades_rida({"id_evento_rida": id_evento_rida, "id_solicitud": id_solicitud, "id_municipio": id_municipio, "id_departamento": id_departamento, "id_almacen": id_almacen, "desglosar_prioridad": desglosar_prioridad}, user)
         return success_response(data)
     except Exception as e:
         _http_error(e)

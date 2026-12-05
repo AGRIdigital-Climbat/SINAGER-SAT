@@ -549,14 +549,35 @@ class AlmacenesService:
         if params.get("id_solicitud"):
             where.append("fr.id_evento_rida = (SELECT s.id_evento_rida FROM rida.solicitud s WHERE s.id_solicitud = :id_solicitud)")
             p["id_solicitud"] = params["id_solicitud"]
+        if params.get("id_almacen"):
+            where.append("EXISTS (SELECT 1 FROM rida.almacen ax WHERE ax.id_almacen=:id_almacen)")
+            p["id_almacen"] = params["id_almacen"]
+
+        # scope de stock: si hay almacen usa ese; si no, usa territorio (municipio/departamento) cuando aplique
+        stock_scope = "TRUE"
+        if params.get("id_almacen"):
+            stock_scope = "st.id_almacen = :id_almacen"
+        elif params.get("id_municipio") or (not self._es_admin(usuario) and usuario.get("id_municipio")):
+            stock_scope = "al.id_municipio = :scope_stock_municipio"
+            p["scope_stock_municipio"] = params.get("id_municipio") or usuario.get("id_municipio")
+        elif params.get("id_departamento") or (not self._es_admin(usuario) and usuario.get("id_departamento")):
+            stock_scope = "al.id_departamento = :scope_stock_departamento"
+            p["scope_stock_departamento"] = params.get("id_departamento") or usuario.get("id_departamento")
+
         where_sql = " AND ".join(where)
+        _dp = params.get("desglosar_prioridad", False)
+        prioridad_group = ", n.prioridad" if (_dp is True or str(_dp).lower() in ("1","true","si","yes")) else ""
+        prioridad_sel = ", n.prioridad" if prioridad_group else ""
         sql = f"""
-        SELECT n.id_articulo, a.nombre, a.unidad_de_medida,
+        SELECT n.id_articulo, a.nombre, a.unidad_de_medida{prioridad_sel},
                ev.id_evento_rida, ev.codigo AS codigo_rida,
                COALESCE(ce.nombre, ce.codigo, CAST(ev.id_estado AS TEXT)) AS estado_evento,
                e.id_municipio, mun.nombre AS municipio,
                COALESCE(SUM(n.cantidad),0) as necesidad_total,
-               COALESCE((SELECT SUM(st.cantidad_disponible) FROM rida.almacen_stock st WHERE st.id_articulo = n.id_articulo),0) as disponible_total
+               COALESCE((SELECT SUM(st.cantidad_disponible)
+                         FROM rida.almacen_stock st
+                         JOIN rida.almacen al ON al.id_almacen = st.id_almacen AND al.estado = 'ACTIVO'
+                         WHERE st.id_articulo = n.id_articulo AND {stock_scope}),0) as disponible_total
         FROM rida.necesidad n
         JOIN rida.familia f ON f.id_familia = n.id_familia
         JOIN rida.formulario_rida fr ON fr.id_formulario = f.id_formulario
@@ -566,8 +587,8 @@ class AlmacenesService:
         LEFT JOIN shared.municipio mun ON mun.id = e.id_municipio
         JOIN rida.cat_articulo a ON a.id_articulo = n.id_articulo
         WHERE {where_sql}
-        GROUP BY n.id_articulo, a.nombre, a.unidad_de_medida, ev.id_evento_rida, ev.codigo, ce.nombre, ce.codigo, ev.id_estado, e.id_municipio, mun.nombre
-        ORDER BY ev.id_evento_rida DESC NULLS LAST, a.nombre ASC, n.id_articulo ASC
+        GROUP BY n.id_articulo, a.nombre, a.unidad_de_medida{prioridad_group}, ev.id_evento_rida, ev.codigo, ce.nombre, ce.codigo, ev.id_estado, e.id_municipio, mun.nombre
+        ORDER BY ev.id_evento_rida DESC NULLS LAST, { 'n.prioridad ASC NULLS LAST,' if prioridad_group else '' } a.nombre ASC, n.id_articulo ASC
         """
         rows = self.db.execute(text(sql), p).mappings().all()
         res = []
@@ -576,7 +597,7 @@ class AlmacenesService:
             disp = float(r['disponible_total'] or 0)
             cubierto = min(need, disp)
             pendiente = max(0, need - disp)
-            res.append({
+            item = {
                 **dict(r),
                 "necesidad": r.get("nombre"),
                 "requerido": need,
@@ -584,7 +605,8 @@ class AlmacenesService:
                 "pendiente": pendiente,
                 "faltante": pendiente,
                 "cobertura_pct": round((disp/need*100) if need>0 else 100, 2),
-            })
+            }
+            res.append(item)
         return res
 
     def _resolver_proveedor_donante(self, data: dict, usuario: dict) -> dict:

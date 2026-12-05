@@ -22,7 +22,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import motor, motor_necesidades
+from . import motor, motor_necesidades, motor_asignacion
 
 # ============================================================================
 #  Helpers SQL (mismo patron que el resto de la API)
@@ -1905,3 +1905,496 @@ def ejecutar_motor_necesidades(db: Session, id_solicitud: int,
                "motoras_eliminadas": len(motoras)}
     return {"id_solicitud": id_solicitud, "persistido": True,
             "necesidades": necesidades, "resumen": resumen}
+
+
+# ============================================================================
+#  MOTOR DE ASIGNACION POR NECESIDADES FAMILIARES (v2.84.0) - REEMPLAZO OPERATIVO
+#  Fuente: rida.necesidad (empadronamiento). Sin reserva. Multinivel.
+# ============================================================================
+
+def _get_evento_rida_de_solicitud(db: Session, id_solicitud: int) -> dict:
+    sol = _sol_or_404(db, id_solicitud)
+    ev = _row(db, """
+        SELECT ev.id_evento_rida, ev.codigo, e.id_departamento, e.id_municipio,
+               mun.nombre AS municipio, dep.nombre AS departamento
+        FROM rida.evento_rida ev
+        JOIN edan.edan e ON e.id_edan = ev.id_edan
+        LEFT JOIN shared.municipio mun ON mun.id = e.id_municipio
+        LEFT JOIN shared.departamento dep ON dep.id = e.id_departamento
+        WHERE ev.id_evento_rida = :id
+    """, {"id": sol["id_evento_rida"]})
+    if not ev:
+        raise HTTPException(status_code=404, detail="Evento RIDA no encontrado para la solicitud")
+    return {**sol, **ev}
+
+
+def listar_kits(db: Session, *, limit: int = 100, skip: int = 0, todos: bool = False,
+                id_categoria_ayuda: int | None = None, objetivo: str | None = None,
+                q: str | None = None, activo: bool | None = None
+                ) -> tuple[list[dict], int]:
+    """Kits: si `todos=true` sin paginar (catálogo fijo). Si no, los más recientes
+    primero (fecha_creacion DESC). Filtros opcionales."""
+    where = ["1=1"]
+    p: dict = {}
+    if activo is not None:
+        where.append("k.activo = :activo")
+        p["activo"] = activo
+    if id_categoria_ayuda:
+        where.append("k.id_categoria_ayuda = :cat")
+        p["cat"] = id_categoria_ayuda
+    if objetivo:
+        where.append("k.objetivo = :objetivo")
+        p["objetivo"] = objetivo
+    if q:
+        where.append("(k.nombre ILIKE :q OR k.codigo ILIKE :q)")
+        p["q"] = f"%{q}%"
+    where_sql = " AND ".join(where)
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qp = dict(p); 
+    if not todos:
+        qp["limit"] = limit; qp["skip"] = skip
+    kits = _rows(db, f"""
+        SELECT k.*, c.nombre AS categoria
+        FROM rida.cat_kit k
+        LEFT JOIN rida.cat_categoria_ayuda c ON c.id_categoria_ayuda = k.id_categoria_ayuda
+        WHERE {where_sql}
+        ORDER BY k.fecha_creacion DESC, k.nombre ASC
+        {page}
+    """, qp)
+    total = (_row(db, f"SELECT COUNT(*) AS n FROM rida.cat_kit k WHERE {where_sql}", p) or {}).get("n", 0)
+    for k in kits:
+        k["detalles"] = _rows(db, """
+            SELECT d.*, a.nombre AS articulo, a.unidad_de_medida, a.peso_unitario_kg, a.volumen_unitario_m3
+            FROM rida.cat_kit_detalle d
+            JOIN rida.cat_articulo a ON a.id_articulo = d.id_articulo
+            WHERE d.id_kit = :id AND d.activo = TRUE
+            ORDER BY d.id_kit_detalle
+        """, {"id": k["id_kit"]})
+    return kits, int(total)
+
+
+def obtener_kit(db: Session, id_kit: int) -> dict:
+    kit = _row(db, "SELECT * FROM rida.cat_kit WHERE id_kit=:id", {"id": id_kit})
+    if not kit:
+        raise HTTPException(status_code=404, detail="Kit no encontrado")
+    kit["detalles"] = _rows(db, """
+        SELECT d.*, a.nombre AS articulo, a.unidad_de_medida, a.peso_unitario_kg, a.volumen_unitario_m3
+        FROM rida.cat_kit_detalle d
+        JOIN rida.cat_articulo a ON a.id_articulo = d.id_articulo
+        WHERE d.id_kit = :id ORDER BY d.id_kit_detalle
+    """, {"id": id_kit})
+    return kit
+
+
+def crear_kit(db: Session, data: dict) -> dict:
+    existe = _row(db, "SELECT 1 FROM rida.cat_kit WHERE codigo=:c", {"c": data["codigo"]})
+    if existe:
+        raise HTTPException(status_code=409, detail=f"Ya existe un kit con codigo {data['codigo']}")
+    kit = _row(db, """
+        INSERT INTO rida.cat_kit (codigo, nombre, id_categoria_ayuda, objetivo, version, base_normativa, activo)
+        VALUES (:codigo, :nombre, :id_categoria_ayuda, :objetivo, :version, :base_normativa, :activo)
+        RETURNING *
+    """, {"codigo": data["codigo"], "nombre": data["nombre"],
+          "id_categoria_ayuda": data.get("id_categoria_ayuda"),
+          "objetivo": data.get("objetivo") or "POR_PERSONA",
+          "version": data.get("version") or 1,
+          "base_normativa": data.get("base_normativa"),
+          "activo": data.get("activo") if data.get("activo") is not None else True})
+    for d in data.get("detalles") or []:
+        db.execute(text("""
+            INSERT INTO rida.cat_kit_detalle (id_kit, id_articulo, cantidad_por_persona, unidad, condicion, activo)
+            VALUES (:id_kit, :id_articulo, :cantidad_por_persona, :unidad, :condicion, TRUE)
+            ON CONFLICT (id_kit, id_articulo, condicion) DO UPDATE SET cantidad_por_persona=EXCLUDED.cantidad_por_persona, unidad=EXCLUDED.unidad, activo=TRUE
+        """), {"id_kit": kit["id_kit"], "id_articulo": d["id_articulo"], "cantidad_por_persona": d.get("cantidad_por_persona", 0),
+               "unidad": d.get("unidad"), "condicion": d.get("condicion", "TODOS")})
+    db.commit()
+    return obtener_kit(db, kit["id_kit"])
+
+
+def actualizar_kit(db: Session, id_kit: int, data: dict) -> dict:
+    obtener_kit(db, id_kit)
+    campos = {k: v for k, v in data.items() if k in {"nombre","id_categoria_ayuda","objetivo","version","base_normativa","activo"} and v is not None}
+    if campos:
+        sets = ", ".join([f"{k}=:{k}" for k in campos.keys()])
+        campos["id"] = id_kit
+        db.execute(text(f"UPDATE rida.cat_kit SET {sets}, fecha_modificacion=NOW() WHERE id_kit=:id"), campos)
+    if data.get("detalles") is not None:
+        db.execute(text("DELETE FROM rida.cat_kit_detalle WHERE id_kit=:id"), {"id": id_kit})
+        for d in data.get("detalles") or []:
+            db.execute(text("""
+                INSERT INTO rida.cat_kit_detalle (id_kit, id_articulo, cantidad_por_persona, unidad, condicion, activo)
+                VALUES (:id_kit, :id_articulo, :cantidad_por_persona, :unidad, :condicion, TRUE)
+            """), {"id_kit": id_kit, "id_articulo": d["id_articulo"], "cantidad_por_persona": d.get("cantidad_por_persona", 0),
+                   "unidad": d.get("unidad"), "condicion": d.get("condicion", "TODOS")})
+    db.commit()
+    return obtener_kit(db, id_kit)
+
+
+def calcular_necesidad_kit_familia(db: Session, id_familia: int, id_kit: int) -> dict:
+    kit = obtener_kit(db, id_kit)
+    detalle = []
+    for d in kit["detalles"]:
+        personas = motor_asignacion.calcular_personas_base(db, id_familia, d.get("condicion") or "TODOS")
+        cantidad = round(float(d.get("cantidad_por_persona") or 0) * personas, 3)
+        detalle.append({
+            "id_articulo": d["id_articulo"], "articulo": d.get("articulo"), "condicion": d.get("condicion"),
+            "cantidad_por_persona": float(d.get("cantidad_por_persona") or 0), "personas_elegibles": personas,
+            "cantidad_sugerida": cantidad, "unidad": d.get("unidad") or d.get("unidad_de_medida"),
+        })
+    total_personas = motor_asignacion.calcular_personas_base(db, id_familia, "TODOS")
+    return {"id_familia": id_familia, "id_kit": id_kit, "kit": kit.get("nombre"), "objetivo": kit.get("objetivo"),
+            "personas_base_familia": total_personas, "detalle": detalle}
+
+
+def _persistir_plan(db: Session, id_solicitud: int, id_evento_rida: int, resultado: dict, user: dict | None) -> str:
+    plan = _row(db, """
+        INSERT INTO rida.plan_asignacion
+            (id_solicitud, id_evento_rida, modo, estado, alcance, total_necesidades, total_familias,
+             total_requerido, total_asignado, total_faltante, id_usuario)
+        VALUES (:sol, :ev, 'confirmado', 'vigente', CAST(:alcance AS jsonb), :ln, :fam, :req, :asig, :falt, :usr)
+        RETURNING id_plan
+    """, {"sol": id_solicitud, "ev": id_evento_rida, "alcance": json.dumps(resultado.get("parametros", {})),
+          "ln": resultado["totales"]["lineas"], "fam": resultado["totales"]["familias"],
+          "req": resultado["totales"]["requerido"], "asig": resultado["totales"]["asignado"],
+          "falt": resultado["totales"]["faltante"], "usr": (user or {}).get("id_usuario")})
+    id_plan = plan["id_plan"]
+    for l in resultado.get("detalle", []):
+        if not l.get("id_articulo"):
+            continue
+        db.execute(text("""
+            INSERT INTO rida.plan_asignacion_detalle
+                (id_plan, id_necesidad, id_familia, id_edan_localidad, localidad, id_articulo, id_kit,
+                 prioridad_necesidad, score_vulnerabilidad, personas_base, requerido, atendido_previo,
+                 brecha, asignado, faltante, id_almacen, nivel_origen, estado_linea, motivo_faltante)
+            VALUES (:id_plan, :id_necesidad, :id_familia, :id_edan_localidad, :localidad, :id_articulo, :id_kit,
+                 :prioridad, :score, :personas, :requerido, :atendido, :brecha, :asignado, :faltante,
+                 :id_almacen, :nivel, :estado, :motivo)
+        """), {"id_plan": id_plan, "id_necesidad": l.get("id_necesidad"), "id_familia": l.get("id_familia"),
+               "id_edan_localidad": l.get("id_edan_localidad"), "localidad": l.get("localidad"),
+               "id_articulo": l.get("id_articulo"), "id_kit": l.get("id_kit"),
+               "prioridad": l.get("prioridad_necesidad"), "score": l.get("score_vulnerabilidad"),
+               "personas": l.get("personas_base"), "requerido": l.get("requerido"),
+               "atendido": l.get("atendido_previo"), "brecha": l.get("brecha"),
+               "asignado": l.get("asignado"), "faltante": l.get("faltante"),
+               "id_almacen": l.get("id_almacen"), "nivel": l.get("nivel_origen", "SIN_COBERTURA"),
+               "estado": l.get("estado_linea", "PENDIENTE"), "motivo": l.get("motivo_faltante")})
+
+    for ap in resultado.get("solicitudes_apoyo", []):
+        cab = _row(db, """
+            INSERT INTO rida.solicitud_apoyo
+                (id_plan, id_solicitud, id_evento_rida, nivel_origen, nivel_destino, estado, motivo, id_usuario)
+            VALUES (:id_plan, :sol, :ev, :origen, :destino, 'PENDIENTE', :motivo, :usr)
+            RETURNING id_solicitud_apoyo
+        """, {"id_plan": id_plan, "sol": id_solicitud, "ev": id_evento_rida,
+              "origen": ap.get("nivel_origen"), "destino": ap.get("nivel_destino"),
+              "motivo": f"Faltante por falta de stock en nivel {ap.get('nivel_origen')}",
+              "usr": (user or {}).get("id_usuario")})
+        db.execute(text("""
+            INSERT INTO rida.solicitud_apoyo_detalle
+                (id_solicitud_apoyo, id_articulo, cantidad_faltante, prioridad_maxima, familias_afectadas, localidad_resumen)
+            VALUES (:id_ap, :id_articulo, :cant, :prio, :fam, :loc)
+        """), {"id_ap": cab["id_solicitud_apoyo"], "id_articulo": ap.get("id_articulo"),
+               "cant": ap.get("cantidad_faltante"), "prio": ap.get("prioridad_maxima"),
+               "fam": ap.get("familias_afectadas"), "loc": ", ".join(ap.get("localidades") or [])})
+    return str(id_plan)
+
+
+def preview_asignacion_necesidades(db: Session, id_solicitud: int, filtros: dict, user: dict | None) -> dict:
+    ctx = _get_evento_rida_de_solicitud(db, id_solicitud)
+    validar_scope(db, user or {}, id_solicitud)
+    resultado = motor_asignacion.ejecutar_asignacion(
+        db, id_solicitud=id_solicitud, id_evento_rida=ctx["id_evento_rida"], filtros=filtros)
+    resultado["evento"] = {k: ctx.get(k) for k in ["id_evento_rida","codigo","id_departamento","id_municipio","municipio","departamento"]}
+    resultado["modo"] = "preview"
+    return resultado
+
+
+def confirmar_asignacion_necesidades(db: Session, id_solicitud: int, filtros: dict, user: dict | None) -> dict:
+    ctx = _get_evento_rida_de_solicitud(db, id_solicitud)
+    validar_scope(db, user or {}, id_solicitud)
+    # solo en etapas operativas de aprobacion/gestion
+    resultado = motor_asignacion.ejecutar_asignacion(
+        db, id_solicitud=id_solicitud, id_evento_rida=ctx["id_evento_rida"], filtros=filtros)
+    resultado["evento"] = {k: ctx.get(k) for k in ["id_evento_rida","codigo","id_departamento","id_municipio","municipio","departamento"]}
+    # marcar planes previos vigentes como reemplazados
+    db.execute(text("UPDATE rida.plan_asignacion SET estado='reemplazado' WHERE id_solicitud=:id AND estado='vigente'"), {"id": id_solicitud})
+    id_plan = _persistir_plan(db, id_solicitud, ctx["id_evento_rida"], resultado, user)
+    db.commit()
+    resultado["id_plan"] = id_plan
+    resultado["modo"] = "confirmado"
+    return resultado
+
+
+def listar_planes_asignacion(db: Session, id_solicitud: int, *,
+                             limit: int = 50, skip: int = 0, todos: bool = False,
+                             modo: str | None = None, estado: str | None = None,
+                             fecha_desde=None, fecha_hasta=None
+                             ) -> tuple[list[dict], int]:
+    """Planes del expediente: más recientes primero. Filtros opcionales."""
+    where = ["id_solicitud = :id"]
+    p: dict = {"id": id_solicitud}
+    if modo:
+        where.append("modo = :modo")
+        p["modo"] = modo
+    if estado:
+        where.append("estado = :estado")
+        p["estado"] = estado
+    if fecha_desde:
+        where.append("fecha_creacion >= :fd")
+        p["fd"] = fecha_desde
+    if fecha_hasta:
+        where.append("fecha_creacion <= :fh")
+        p["fh"] = fecha_hasta
+    ws = " AND ".join(where)
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qp = dict(p)
+    if not todos:
+        qp["limit"] = limit; qp["skip"] = skip
+    rows = _rows(db, f"""
+        SELECT pa.id_plan, pa.id_solicitud, pa.id_evento_rida, pa.modo, pa.estado,
+               pa.total_necesidades, pa.total_familias, pa.total_requerido,
+               pa.total_asignado, pa.total_faltante, pa.id_usuario, pa.fecha_creacion,
+               u.nombre AS usuario
+        FROM rida.plan_asignacion pa
+        LEFT JOIN usuarios.usuario u ON u.id_usuario = pa.id_usuario
+        WHERE {ws}
+        ORDER BY pa.fecha_creacion DESC
+        {page}
+    """, qp)
+    total = (_row(db, f"SELECT COUNT(*) AS n FROM rida.plan_asignacion pa WHERE {ws}", p) or {}).get("n", 0)
+    return rows, int(total)
+
+
+def obtener_plan_asignacion(db: Session, id_plan: str) -> dict:
+    plan = _row(db, "SELECT * FROM rida.plan_asignacion WHERE id_plan = CAST(:id AS uuid)", {"id": id_plan})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan de asignación no encontrado")
+    detalle = _rows(db, """
+        SELECT d.*, a.nombre AS articulo, a.unidad_de_medida, al.nombre AS almacen
+        FROM rida.plan_asignacion_detalle d
+        LEFT JOIN rida.cat_articulo a ON a.id_articulo = d.id_articulo
+        LEFT JOIN rida.almacen al ON al.id_almacen = d.id_almacen
+                WHERE d.id_plan = CAST(:id AS uuid)
+        ORDER BY d.prioridad_necesidad ASC NULLS LAST, d.score_vulnerabilidad DESC, d.localidad NULLS LAST, d.id_familia, d.id_plan_detalle
+    """, {"id": id_plan})
+    apoyos = _rows(db, """
+        SELECT sa.*, (
+            SELECT json_agg(json_build_object('id_articulo', sd.id_articulo, 'articulo', ar.nombre, 'cantidad_faltante', sd.cantidad_faltante,
+                           'prioridad_maxima', sd.prioridad_maxima, 'familias_afectadas', sd.familias_afectadas, 'localidad_resumen', sd.localidad_resumen))
+            FROM rida.solicitud_apoyo_detalle sd LEFT JOIN rida.cat_articulo ar ON ar.id_articulo=sd.id_articulo
+            WHERE sd.id_solicitud_apoyo = sa.id_solicitud_apoyo
+        ) AS detalle
+        FROM rida.solicitud_apoyo sa WHERE sa.id_plan = CAST(:id AS uuid) ORDER BY sa.id_solicitud_apoyo
+    """, {"id": id_plan})
+    plan["detalle"] = detalle
+    plan["solicitudes_apoyo"] = apoyos
+    return plan
+
+
+def plan_abastecimiento_rida(db: Session, id_solicitud: int, filtros: dict, user: dict | None) -> dict:
+    """API de calculo completo para atender un RIDA: necesidades, brecha, stock, logistica, por localidad."""
+    res = preview_asignacion_necesidades(db, id_solicitud, filtros, user)
+    # agregar pasos/estimacion operativa
+    total_familias = res["totales"]["familias"]
+    peso = float(res["totales"].get("peso_total_kg") or 0)
+    volumen = float(res["totales"].get("volumen_total_m3") or 0)
+    # estimaciones logísticas simples (configurables a futuro)
+    cap_camion_kg = 3500
+    cap_camion_m3 = 20
+    camiones_por_peso = (peso / cap_camion_kg) if cap_camion_kg else 0
+    camiones_por_vol = (volumen / cap_camion_m3) if cap_camion_m3 else 0
+    res["estimacion_logistica"] = {
+        "peso_total_kg": peso,
+        "volumen_total_m3": volumen,
+        "camiones_estimados_por_peso_3_5t": round(camiones_por_peso, 2),
+        "camiones_estimados_por_volumen_20m3": round(camiones_por_vol, 2),
+        "camiones_estimados_recomendados": int(-(-max(camiones_por_peso, camiones_por_vol) // 1)) if max(camiones_por_peso, camiones_por_vol) > 0 else 0,
+        "familias_total": total_familias,
+        "nota": "Estimación referencial. Ajustar con capacidad real de vehículo y ruta."
+    }
+    # pasos operativos sugeridos
+    res["pasos_operativos"] = [
+        {"orden": 1, "paso": "Validar empadronamiento y necesidades por familia (fuente)"},
+        {"orden": 2, "paso": "Ejecutar asignación por prioridad (alta->baja) y vulnerabilidad"},
+        {"orden": 3, "paso": "Verificar stock por almacén (municipal->departamental->nacional)"},
+        {"orden": 4, "paso": "Generar PECOSA por almacén desde consolidado asignado"},
+        {"orden": 5, "paso": "Despachar (FEFO, registro SALIDA, evidencia) por localidad"},
+        {"orden": 6, "paso": "Registrar acta/firma/foto/GPS por familia"},
+        {"orden": 7, "paso": "Emitir solicitud de apoyo por faltantes a nivel superior"},
+    ]
+    return res
+
+
+def anular_plan_asignacion(db: Session, id_plan: str, user: dict | None) -> dict:
+    plan = _row(db, "SELECT * FROM rida.plan_asignacion WHERE id_plan = CAST(:id AS uuid)", {"id": id_plan})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan de asignación no encontrado")
+    if plan["estado"] != "vigente":
+        raise HTTPException(status_code=409, detail=f"Plan ya no está vigente (estado={plan['estado']})")
+    db.execute(text("UPDATE rida.plan_asignacion SET estado='anulado' WHERE id_plan=CAST(:id AS uuid)"), {"id": id_plan})
+    db.execute(text("""UPDATE rida.solicitud_apoyo SET estado='CANCELADA'
+        WHERE id_plan = CAST(:id AS uuid) AND estado='PENDIENTE'"""), {"id": id_plan})
+    db.commit()
+    return obtener_plan_asignacion(db, id_plan)
+
+
+def plan_consolidado(db: Session, id_plan: str) -> list[dict]:
+    obtener_plan_asignacion(db, id_plan)
+    return _rows(db, """
+        SELECT d.id_articulo, a.nombre AS articulo, a.unidad_de_medida AS unidad,
+               d.id_almacen, al.nombre AS almacen, d.nivel_origen,
+               SUM(d.requerido) AS requerido, SUM(d.atendido_previo) AS atendido_previo,
+               SUM(d.brecha) AS brecha, SUM(d.asignado) AS asignado, SUM(d.faltante) AS faltante,
+               COUNT(DISTINCT d.id_familia) AS familias,
+               COUNT(DISTINCT d.id_edan_localidad) AS localidades,
+               ROUND(SUM(d.asignado * COALESCE(a.peso_unitario_kg,0)),3) AS peso_total_kg,
+               ROUND(SUM(d.asignado * COALESCE(a.volumen_unitario_m3,0)),6) AS volumen_total_m3,
+               MIN(d.prioridad_necesidad) AS prioridad_maxima
+        FROM rida.plan_asignacion_detalle d
+        JOIN rida.cat_articulo a ON a.id_articulo = d.id_articulo
+        LEFT JOIN rida.almacen al ON al.id_almacen = d.id_almacen
+        WHERE d.id_plan = CAST(:id AS uuid)
+        GROUP BY d.id_articulo, a.nombre, a.unidad_de_medida, d.id_almacen, al.nombre, d.nivel_origen
+        ORDER BY prioridad_maxima ASC, d.nivel_origen ASC, a.nombre ASC, al.nombre NULLS LAST
+    """, {"id": id_plan})
+
+
+def plan_por_localidad(db: Session, id_plan: str) -> list[dict]:
+    obtener_plan_asignacion(db, id_plan)
+    return _rows(db, """
+        SELECT d.id_edan_localidad, d.localidad,
+               COUNT(DISTINCT d.id_familia) AS familias,
+               SUM(d.personas_base) AS personas_base,
+               SUM(d.requerido) AS requerido, SUM(d.atendido_previo) AS atendido_previo,
+               SUM(d.brecha) AS brecha, SUM(d.asignado) AS asignado, SUM(d.faltante) AS faltante,
+               ROUND(SUM(d.asignado * COALESCE(a.peso_unitario_kg,0)),3) AS peso_kg,
+               ROUND(SUM(d.asignado * COALESCE(a.volumen_unitario_m3,0)),6) AS volumen_m3,
+               MIN(d.prioridad_necesidad) AS prioridad_maxima,
+               MAX(d.score_vulnerabilidad) AS score_max
+        FROM rida.plan_asignacion_detalle d
+        LEFT JOIN rida.cat_articulo a ON a.id_articulo = d.id_articulo
+        WHERE d.id_plan = CAST(:id AS uuid)
+        GROUP BY d.id_edan_localidad, d.localidad
+        ORDER BY prioridad_maxima ASC, faltante DESC, localidad NULLS LAST
+    """, {"id": id_plan})
+
+
+def plan_faltantes(db: Session, id_plan: str) -> list[dict]:
+    obtener_plan_asignacion(db, id_plan)
+    return _rows(db, """
+        SELECT d.*
+        FROM rida.plan_asignacion_detalle d
+        WHERE d.id_plan = CAST(:id AS uuid) AND d.faltante > 0
+        ORDER BY d.prioridad_necesidad ASC, d.score_vulnerabilidad DESC, d.faltante DESC, d.id_plan_detalle
+    """, {"id": id_plan})
+
+
+def listar_solicitudes_apoyo(db: Session, *, limit: int = 100, skip: int = 0, todos: bool = False,
+                             id_plan: str | None = None, id_evento_rida: int | None = None,
+                             id_solicitud: int | None = None, estado: str | None = None,
+                             nivel_destino: str | None = None, nivel_origen: str | None = None,
+                             fecha_desde=None, fecha_hasta=None) -> tuple[list[dict], int]:
+    where = ["1=1"]
+    p: dict = {}
+    if id_plan:
+        where.append("sa.id_plan = CAST(:plan AS uuid)")
+        p["plan"] = id_plan
+    if id_evento_rida:
+        where.append("sa.id_evento_rida = :ev")
+        p["ev"] = id_evento_rida
+    if id_solicitud:
+        where.append("sa.id_solicitud = :sol")
+        p["sol"] = id_solicitud
+    if estado:
+        where.append("sa.estado = :estado")
+        p["estado"] = estado
+    if nivel_destino:
+        where.append("sa.nivel_destino = :nd")
+        p["nd"] = nivel_destino
+    if nivel_origen:
+        where.append("sa.nivel_origen = :no")
+        p["no"] = nivel_origen
+    if fecha_desde:
+        where.append("sa.fecha_creacion >= :fd")
+        p["fd"] = fecha_desde
+    if fecha_hasta:
+        where.append("sa.fecha_creacion <= :fh")
+        p["fh"] = fecha_hasta
+    ws = " AND ".join(where)
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qp = dict(p)
+    if not todos:
+        qp["limit"] = limit; qp["skip"] = skip
+    rows = _rows(db, f"""
+        SELECT sa.*, ev.codigo AS codigo_rida,
+               u.nombre AS solicitante,
+               (SELECT COUNT(*) FROM rida.solicitud_apoyo_detalle sd WHERE sd.id_solicitud_apoyo = sa.id_solicitud_apoyo) AS n_articulos,
+               (SELECT COALESCE(SUM(sd.cantidad_faltante),0) FROM rida.solicitud_apoyo_detalle sd WHERE sd.id_solicitud_apoyo = sa.id_solicitud_apoyo) AS cantidad_total
+        FROM rida.solicitud_apoyo sa
+        LEFT JOIN rida.evento_rida ev ON ev.id_evento_rida = sa.id_evento_rida
+        LEFT JOIN usuarios.usuario u ON u.id_usuario = sa.id_usuario
+        WHERE {ws}
+        ORDER BY sa.fecha_creacion DESC
+        {page}
+    """, qp)
+    total = (_row(db, f"SELECT COUNT(*) AS n FROM rida.solicitud_apoyo sa WHERE {ws}", p) or {}).get("n", 0)
+    for r in rows:
+        r["detalle"] = _rows(db, """
+            SELECT sd.*, a.nombre AS articulo, a.unidad_de_medida
+            FROM rida.solicitud_apoyo_detalle sd
+            LEFT JOIN rida.cat_articulo a ON a.id_articulo = sd.id_articulo
+            WHERE sd.id_solicitud_apoyo = :id ORDER BY sd.id_detalle
+        """, {"id": r["id_solicitud_apoyo"]})
+    return rows, int(total)
+
+
+def actualizar_solicitud_apoyo(db: Session, id_solicitud_apoyo: int, estado: str, user: dict | None) -> dict:
+    if estado not in ("PENDIENTE","ENVIADA","ATENDIDA","RECHAZADA","CANCELADA"):
+        raise HTTPException(status_code=422, detail="Estado inválido")
+    sa = _row(db, "SELECT * FROM rida.solicitud_apoyo WHERE id_solicitud_apoyo=:id", {"id": id_solicitud_apoyo})
+    if not sa:
+        raise HTTPException(status_code=404, detail="Solicitud de apoyo no encontrada")
+    sa = _row(db, """UPDATE rida.solicitud_apoyo
+        SET estado=:estado, fecha_atencion = CASE WHEN :estado IN ('ATENDIDA','RECHAZADA','CANCELADA') THEN NOW() ELSE fecha_atencion END
+        WHERE id_solicitud_apoyo=:id RETURNING *""", {"id": id_solicitud_apoyo, "estado": estado})
+    db.commit()
+    return sa
+
+
+def listar_parametros_prioridad(db: Session, solo_activos: bool = False) -> list[dict]:
+    """Catálogo: devuelve completo (Ley 602 art.5.7: vulnerables)."""
+    where = "WHERE activo = TRUE" if solo_activos else ""
+    return _rows(db, f"SELECT * FROM rida.parametro_prioridad {where} ORDER BY clave", {})
+
+
+def crear_parametro_prioridad(db: Session, data: dict) -> dict:
+    r = _row(db, """INSERT INTO rida.parametro_prioridad (clave, descripcion, peso, activo)
+        VALUES (:clave, :descripcion, :peso, COALESCE(:activo, TRUE))
+        ON CONFLICT (clave) DO UPDATE SET descripcion=EXCLUDED.descripcion, peso=EXCLUDED.peso, activo=EXCLUDED.activo
+        RETURNING *""",
+        {"clave": data["clave"], "descripcion": data.get("descripcion"),
+         "peso": int(data.get("peso") or 0), "activo": data.get("activo")})
+    db.commit()
+    return dict(r._mapping) if hasattr(r, "_mapping") else r
+
+
+def actualizar_parametro_prioridad(db: Session, id_parametro: int, data: dict) -> dict:
+    campos = {k: v for k, v in data.items() if k in ("descripcion", "peso", "activo") and v is not None}
+    if not campos:
+        raise HTTPException(status_code=422, detail="Nada que actualizar")
+    campos["id"] = id_parametro
+    sets = ", ".join(f"{k}=:{k}" for k in campos if k != "id")
+    r = _row(db, f"UPDATE rida.parametro_prioridad SET {sets} WHERE id_parametro=:id RETURNING *", campos)
+    if not r:
+        raise HTTPException(status_code=404, detail="Parámetro no encontrado")
+    db.commit()
+    return r
+
+
+def desactivar_parametro_prioridad(db: Session, id_parametro: int) -> dict:
+    r = _row(db, "UPDATE rida.parametro_prioridad SET activo=FALSE WHERE id_parametro=:id RETURNING *",
+             {"id": id_parametro})
+    if not r:
+        raise HTTPException(status_code=404, detail="Parámetro no encontrado")
+    db.commit()
+    return r

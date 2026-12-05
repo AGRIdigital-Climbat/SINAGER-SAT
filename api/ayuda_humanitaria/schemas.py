@@ -90,6 +90,40 @@ class MotorCalculoRequest(BaseModel):
     forzar: bool = Field(
         False, description="true = recalcular tambien sobre filas fuente='manual'")
 
+class KitDetalleCreate(BaseModel):
+    id_articulo: int
+    cantidad_por_persona: float = Field(..., ge=0)
+    unidad: str | None = None
+    condicion: str = Field('TODOS')
+
+class KitCreate(BaseModel):
+    codigo: str
+    nombre: str
+    id_categoria_ayuda: int | None = None
+    objetivo: Literal['POR_PERSONA', 'POR_FAMILIA'] = 'POR_PERSONA'
+    version: int = 1
+    base_normativa: str | None = None
+    activo: bool = True
+    detalles: list[KitDetalleCreate] = []
+
+class KitUpdate(BaseModel):
+    nombre: str | None = None
+    id_categoria_ayuda: int | None = None
+    objetivo: Literal['POR_PERSONA', 'POR_FAMILIA'] | None = None
+    version: int | None = None
+    base_normativa: str | None = None
+    activo: bool | None = None
+    detalles: list[KitDetalleCreate] | None = None
+
+class AsignacionRequest(BaseModel):
+    solo_pendientes: bool = True
+    id_municipio: int | None = None
+    id_edan_localidad: int | None = None
+    prioridad_max: int | None = Field(None, ge=1, le=3)
+    id_categoria_ayuda: int | None = None
+    persistir: bool = False
+
+
 
 class ArticuloUpdate(BaseModel):
     cantidad: float | None = None
