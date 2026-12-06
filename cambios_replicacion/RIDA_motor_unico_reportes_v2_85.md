@@ -659,4 +659,95 @@ Sin migración: no toca BD, se revierte limpiamente.
 |---|---|---|
 | 2026-12-05 | v2.85.0 | Motor único (kit geográfico × empadronamiento), DROP motores viejos, zonas A3, gate `plan_asignacion_vigente`, reportes `que-se-necesita` / `que-puedo-entregar`. |
 | 2026-12-05 | v2.85.1 | Sync unificado de necesidades en `POST /rida/empadronamiento/sync`; campo `prioridad_por_perfil` en `calcular-necesidades` (deriva prioridad sin pisar manual); `perfil_vulnerables` persistido en plan_asignacion_detalle; `personas` por perfil en reporte 2. |
+| 2026-12-06 | v2.85.2 | **Bugfix aislamiento de modalidades**: `GET /ayuda-humanitaria/expedientes` fuerza `id_modalidad=1` por default (antes mezclaba UMEE/Rehabilitación). Escape `?todas_modalidades=true`. `_sol_or_404` lanza 409 si la solicitud no es AH (cubre todas las acciones: detalle, iniciar, asignación, orden, despacho, acta, cierre). 422 si el cliente manda `id_modalidad≠1`. Limpieza de planes UMEE/Rehab contaminados. Sin migración BD. |
+
+## 14. v2.85.2 — aislamiento de modalidades (bugfix)
+
+**Contexto**: al crear una respuesta inmediata (UMEE) aparecían **2 registros en
+el Work Queue de Ayuda Humanitaria**. El listado `/ayuda-humanitaria/expedientes`
+no filtraba por `id_modalidad` y devolvía UMEE (id_modalidad=2) y Rehabilitación
+(id_modalidad=3/4) mezclados con Ayuda Humanitaria (id_modalidad=1). Peor aún,
+las acciones AH operaban sobre solicitudes de otras modalidades (se confirmaron
+planes de asignación AH sobre expedientes UMEE por error).
+
+### Archivos tocados
+
+- `api/ayuda_humanitaria/service.py`:
+  - Constante nueva `MODALIDAD_AH = 1`.
+  - `listar_expedientes`: fuerza `s.id_modalidad = MODALIDAD_AH` salvo
+    `?todas_modalidades=true`. Si el cliente manda `id_modalidad` distinto de
+    1 sin el escape, **422**.
+  - `_sol_or_404`: parámetro `solo_ah: bool = True`. Si la solicitud no es
+    `id_modalidad=1` lanza **409** con mensaje que indica la API correcta.
+  - `get_expediente`, `listar_planes_asignacion`: ahora llaman a `_sol_or_404`
+    para heredar la validación.
+- `api/ayuda_humanitaria/router.py`:
+  - Ruta `GET /expedientes`: nuevo query param `todas_modalidades: bool = False`
+    y descripción actualizada (default `id_modalidad=1`).
+  - `id_modalidad` marcado como deprecated en la descripción.
+
+### Comportamiento esperado
+
+| Llamada | Antes | Después v2.85.2 |
+|---|---|---|
+| `GET /ayuda-humanitaria/expedientes` | AH + UMEE + Rehab mezclados | Solo AH (id_modalidad=1) |
+| `GET /ayuda-humanitaria/expedientes?todas_modalidades=true` | N/A | Todas (escape de auditoría) |
+| `GET /ayuda-humanitaria/expedientes?id_modalidad=1` | Solo AH | Solo AH (idempotente) |
+| `GET /ayuda-humanitaria/expedientes?id_modalidad=2` | Solo UMEE | **422** (no tiene sentido en AH) |
+| `GET /ayuda-humanitaria/expedientes/{id_umee}` | 200 (devolvía datos UMEE) | **409** |
+| `POST /ayuda-humanitaria/expedientes/{id_umee}/asignacion/confirmar` | 201 (creaba plan AH sobre UMEE) | **409** |
+| `POST /ayuda-humanitaria/expedientes/{id_umee}/iniciar` | 200 (iniciaba workflow AH sobre UMEE) | **409** |
+| `POST /ayuda-humanitaria/expedientes/{id_umee}/autorizar` | variable según rol | **409** |
+| `GET /rida/umee/expedientes` | solo UMEE | sin cambio ✓ |
+| `GET /rida/solicitudes?id_evento_rida=X` | todas las modalidades | sin cambio ✓ |
+| `GET /rida/solicitudes?id_modalidad=3` | solo Rehab-Insumos | sin cambio ✓ |
+
+### Limpieza de datos en dev (ejecutada)
+
+```sql
+UPDATE rida.plan_asignacion pa SET estado='anulado'
+  FROM rida.solicitud s
+ WHERE s.id_solicitud = pa.id_solicitud
+   AND s.id_modalidad <> 1 AND pa.estado='vigente';
+-- 1 fila afectada (plan 3f685a6a sobre solicitud UMEE 3)
+
+UPDATE rida.solicitud_apoyo SET estado='CANCELADA'
+ WHERE estado='PENDIENTE'
+   AND id_plan IN (SELECT pa.id_plan FROM rida.plan_asignacion pa
+                   JOIN rida.solicitud s ON s.id_solicitud=pa.id_solicitud
+                   WHERE s.id_modalidad <> 1);
+-- 14 apoyos cancelados (del mismo plan UMEE contaminado)
+```
+
+### Replicación en el gemelo (v2.85.2)
+
+**Sin migración BD**. Basta con:
+
+1. `git pull origin actualizaciones`
+2. `sudo systemctl restart sinagersat-api.service`
+3. Verificar:
+   ```bash
+   TOKEN=$(curl -s -X POST -H "Content-Type: application/json" \
+     -d '{"usuario":"UGRSCZ","contrasena":"12345678"}' \
+     http://localhost:8000/api/v2/auth/login | jq -r .data.access_token)
+   B="Authorization: Bearer $TOKEN"
+   # Solo AH (no debe aparecer modalidad 2):
+   curl -s -H "$B" "http://localhost:8000/api/v2/ayuda-humanitaria/expedientes?todos=true" \
+     | jq '[.data[]|.id_modalidad]|unique'  # [1]
+   # 422 si se intenta otra modalidad sin escape:
+   curl -s -o /dev/null -w "%{http_code}\n" -H "$B" \
+     "http://localhost:8000/api/v2/ayuda-humanitaria/expedientes?id_modalidad=2"  # 422
+   ```
+4. Si hay planes sobre solicitudes no-AH (puede haber quedado de pruebas):
+   ejecutar los UPDATEs de "Limpieza de datos en dev" arriba.
+
+### Rollback
+
+```bash
+git revert HEAD   # revierte el commit v2.85.2
+sudo systemctl restart sinagersat-api.service
+```
+
+Sin migración BD.
+
 

@@ -693,10 +693,70 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
   http://localhost:8000/api/v2/rida/empadronamiento/sync | jq '.data.necesidades'
 ```
 
-## 14. Control de cambios
+## 15. Aislamiento de modalidades (v2.85.2)
+
+Cada Work Queue atiende **solo su modalidad**:
+
+| Modalidad | `id_modalidad` | API del listado | API del detalle |
+|---|---|---|---|
+| Ayuda Humanitaria | 1 | `GET /ayuda-humanitaria/expedientes` | `GET /ayuda-humanitaria/expedientes/{id}` |
+| Respuesta Rápida UMEE | 2 | `GET /rida/umee/expedientes` | `GET /rida/umee/expedientes/{id}` |
+| Rehabilitación-Insumos | 3 | `GET /rida/solicitudes?id_modalidad=3` | `GET /rida/solicitudes/{id}` |
+| Rehabilitación-Reconstrucción | 4 | `GET /rida/solicitudes?id_modalidad=4` | `GET /rida/solicitudes/{id}` |
+
+**Bug corregido v2.85.2**: antes, `GET /ayuda-humanitaria/expedientes` no
+filtraba por modalidad y devolvía solicitudes UMEE/Rehabilitación mezcladas.
+Ahora **siempre** filtra por `id_modalidad=1` salvo `?todas_modalidades=true`
+(auditoría VIDECI nacional).
+
+**Validación de modalidad**: todas las acciones AH (`GET /expedientes/{id}`,
+`POST /expedientes/{id}/iniciar`, `/asignacion/preview`, `/asignacion/confirmar`,
+`/asignacion/planes`, `/autorizar`, `/rechazar`, `/orden-despacho`, `/despachar`,
+`/acta-recepcion`, `/cerrar`, etc.) devuelven **409** si la solicitud no es
+`id_modalidad=1`. Antes podían operar sobre una solicitud UMEE por error.
+
+```bash
+# Antes de v2.85.2 (bug):
+GET /ayuda-humanitaria/expedientes → devolvía id=2 (AH) + id=3 (UMEE)
+
+# Después (v2.85.2):
+GET /ayuda-humanitaria/expedientes → solo id=2 (AH)
+GET /ayuda-humanitaria/expedientes?todas_modalidades=true → ambos (auditoría)
+GET /ayuda-humanitaria/expedientes/3 → 409 (UMEE no es AH)
+POST /ayuda-humanitaria/expedientes/3/asignacion/confirmar → 409
+GET /ayuda-humanitaria/expedientes/2/asignacion/planes → 200 (correcto)
+```
+
+### Comportamiento si se pasa `id_modalidad` al endpoint AH
+
+- `?id_modalidad=1` → 200 (aceptado, no hace nada extra).
+- `?id_modalidad=2` (o 3, 4) → **422** con detalle "solo id_modalidad=1"
+  (salvo que también venga `todas_modalidades=true`, en cuyo caso se ignoran
+  los filtros de modalidad).
+
+### Limpieza de datos residuales
+
+Al aplicar v2.85.2 en un entorno con planes creados sobre solicitudes no-AH
+(p.e. en pruebas anteriores), anularlos:
+
+```sql
+UPDATE rida.plan_asignacion pa SET estado='anulado'
+  FROM rida.solicitud s
+  WHERE s.id_solicitud = pa.id_solicitud
+    AND s.id_modalidad <> 1 AND pa.estado='vigente';
+
+UPDATE rida.solicitud_apoyo sa SET estado='CANCELADA'
+  WHERE sa.estado='PENDIENTE'
+    AND sa.id_plan IN (SELECT pa.id_plan FROM rida.plan_asignacion pa
+                       JOIN rida.solicitud s ON s.id_solicitud=pa.id_solicitud
+                       WHERE s.id_modalidad <> 1);
+```
+
+## 16. Control de cambios
 
 | Fecha | Versión | Cambios |
 |---|---|---|
 | 2026-12-05 | v2.84.0 | Primer motor need-driven con asignación por prioridad + multinivel. Tablas `cat_kit`, `plan_asignacion*`, `solicitud_apoyo*`, `parametro_prioridad`. |
 | 2026-12-05 | v2.85.0 | **Un motor único**. `cat_kit` geográfico (A3) + `cat_zona_geografica` + `cat_zona_municipio` + `unidad_base` POR_PERSONA/POR_FAMILIA. DROP `regla_calculo_kit`, `regla_necesidad`, `solicitud_articulo`, `ejecucion_calculo*`. Gate workflow `plan_asignacion_vigente`. Nuevos: `POST /kits/calcular-necesidades`, `GET /reportes/que-se-necesita`, `GET /reportes/que-puedo-entregar`, `GET /reportes/rida/{id}/localidades`, `GET/POST/PUT/DELETE /zonas-geograficas`. Salida reorganizada: **RIDA → localidad → artículo/perfil/prioridad**. |
 | 2026-12-05 | v2.85.1 | **Sync unificado** del empadronamiento offline: `POST /rida/empadronamiento/sync` ahora procesa `necesidades` (con prioridad) en el mismo lote (después de familias/integrantes). **Prioridad derivable**: `POST /kits/calcular-necesidades` acepta `prioridad_por_perfil` (mapa perfil→1..3); `prioridad = min(default, min(perfiles_presentes))`. Las filas `fuente='manual'` **nunca** se sobreescriben sin `forzar_manual`. Reporte 2 expone `personas` por perfil vulnerable en `por_perfil_vulnerable`. Sin migración BD (todo se apoya en columnas existentes de v2.85.0). |
+| 2026-12-06 | v2.85.2 | **Aislamiento de modalidades** (bugfix). `GET /ayuda-humanitaria/expedientes` ahora filtra por `id_modalidad=1` por defecto (antes mezclaba UMEE/Rehabilitación). Escape `?todas_modalidades=true` para auditoría. Si el cliente manda `id_modalidad≠1` sin `todas_modalidades`, devuelve 422. **Validación de modalidad** en `_sol_or_404`: todas las acciones AH (`get_expediente`, `iniciar_motor`, `confirmar_asignacion`, `listar_planes_asignacion`, `autorizar`, `despachar`, etc.) devuelven 409 si la solicitud no es de Ayuda Humanitaria. Limpieza de planes contaminados sobre solicitudes no-AH. Sin migración BD. |

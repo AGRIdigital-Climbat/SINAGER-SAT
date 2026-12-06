@@ -94,6 +94,11 @@ BADGE_POR_NIVEL = BADGE_POR_NIVEL_REF
 ROLES_ADMIN = (1, 2)
 OBS_MIN = 10
 
+# v2.85.2: el Work Queue de Ayuda Humanitaria SOLO muestra solicitudes
+# id_modalidad=1 (Ayuda Humanitaria). UMEE (2) y Rehabilitacion (3/4) tienen
+# sus APIs propias. Para auditoria: ?todas_modalidades=true en el listado.
+MODALIDAD_AH = 1
+
 # Etapas visibles en el Work Queue: desde ENVIADA (v2.60.0: la solicitud nace
 # ahi, sin BORRADOR ni acciones revisar/validar; candidata al paso 4) hasta
 # CERRADA/RECHAZADA.
@@ -364,7 +369,14 @@ SQL_EXPEDIENTE_BASE = """
 """
 
 
-def _sol_or_404(db: Session, id_solicitud: int) -> dict:
+def _sol_or_404(db: Session, id_solicitud: int, *,
+                solo_ah: bool = True) -> dict:
+    """Carga la solicitud o lanza 404.
+
+    v2.85.2: por defecto tambien valida que la solicitud sea de modalidad 1
+    (Ayuda Humanitaria). Lanza 409 si es otra modalidad (UMEE/Rehabilitacion),
+    para evitar que el frontend abra planes/ordenes AH sobre un expediente de
+    otra via."""
     sol = _row(db, """
         SELECT id_solicitud, id_evento_rida, id_modalidad, etapa,
                id_municipio, id_departamento
@@ -372,6 +384,13 @@ def _sol_or_404(db: Session, id_solicitud: int) -> dict:
     """, {"id": id_solicitud})
     if not sol:
         raise HTTPException(status_code=404, detail="Solicitud no encontrada")
+    if solo_ah and int(sol.get("id_modalidad") or 0) != MODALIDAD_AH:
+        raise HTTPException(
+            status_code=409,
+            detail=(f"La solicitud {id_solicitud} no es de Ayuda Humanitaria "
+                    f"(id_modalidad={sol['id_modalidad']}). Usa la API "
+                    f"correspondiente (UMEE /rida/umee/expedientes o "
+                    f"Rehabilitacion /rida/solicitudes?id_modalidad=N)."))
     return sol
 
 
@@ -424,7 +443,11 @@ def listar_expedientes(db: Session, filtros: dict, skip: int, limit: int,
                        todos: bool, user_scope: dict) -> tuple[list, int]:
     """Work Queue: los mas recientes primero. El filtro `estado` es derivado
     (regla 3), asi que se aplica en Python tras calcular el badge: los
-    volumenes de la cola son pequenos y `todos` cubre lotes/KPIs."""
+    volumenes de la cola son pequenos y `todos` cubre lotes/KPIs.
+
+    v2.85.2: por defecto SOLO lista solicitudes id_modalidad=1 (Ayuda
+    Humanitaria). Para ver todas (auditoria): `?todas_modalidades=true`.
+    Si llega `id_modalidad` explicito, gana sobre el default."""
     conds = ["s.etapa = ANY(CAST(:etapas AS text[]))"]
     params: dict = {"etapas": list(ETAPAS_COLA)}
     if user_scope.get("id_municipio"):
@@ -433,9 +456,21 @@ def listar_expedientes(db: Session, filtros: dict, skip: int, limit: int,
     elif user_scope.get("id_departamento"):
         conds.append("COALESCE(s.id_departamento, e.id_departamento) = :scope_departamento")
         params["scope_departamento"] = user_scope["id_departamento"]
-    if filtros.get("id_modalidad"):
+    # v2.85.2: el Work Queue AH SIEMPRE filtra por modalidad=1 salvo
+    # `todas_modalidades=true` (escape hatch para auditoria). Si el cliente
+    # manda `id_modalidad` explicito sin `todas_modalidades`, se 422 para
+    # evitar confusion entre endpoints.
+    if filtros.get("todas_modalidades"):
+        pass
+    elif filtros.get("id_modalidad") is not None and int(filtros["id_modalidad"]) != MODALIDAD_AH:
+        raise HTTPException(
+            status_code=422,
+            detail=("El Work Queue de Ayuda Humanitaria solo lista "
+                    "id_modalidad=1. Use `?todas_modalidades=true` "
+                    "(auditoría) o las APIs propias de UMEE / Rehabilitación."))
+    else:
         conds.append("s.id_modalidad = :id_modalidad")
-        params["id_modalidad"] = filtros["id_modalidad"]
+        params["id_modalidad"] = MODALIDAD_AH
     if filtros.get("id_departamento"):
         conds.append("COALESCE(s.id_departamento, e.id_departamento) = :id_departamento")
         params["id_departamento"] = filtros["id_departamento"]
@@ -522,6 +557,8 @@ def get_orden_despacho(db: Session, id_solicitud: int) -> dict | None:
 
 
 def get_expediente(db: Session, id_solicitud: int, user: dict | None = None) -> dict | None:
+    # v2.85.2: valida modalidad=1 (lanza 409 si es UMEE/Rehabilitacion).
+    _sol_or_404(db, id_solicitud)
     sol = _row(db, SQL_EXPEDIENTE_BASE + " WHERE s.id_solicitud = :id",
                {"id": id_solicitud})
     if not sol:
@@ -1302,7 +1339,9 @@ def listar_planes_asignacion(db: Session, id_solicitud: int, *,
                              modo: str | None = None, estado: str | None = None,
                              fecha_desde=None, fecha_hasta=None
                              ) -> tuple[list[dict], int]:
-    """Planes del expediente: más recientes primero. Filtros opcionales."""
+    """Planes del expediente: más recientes primero. Filtros opcionales.
+    v2.85.2: valida que la solicitud sea modalidad=1 (AH)."""
+    _sol_or_404(db, id_solicitud)
     where = ["id_solicitud = :id"]
     p: dict = {"id": id_solicitud}
     if modo:

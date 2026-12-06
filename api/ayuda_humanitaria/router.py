@@ -105,6 +105,11 @@ def listar_cadena_ayuda(db: Session = Depends(get_db)):
                         "VIDECI). Los campos `estado` (badge), `dias_en_estado`, "
                         "`nombre_tecnico` y `tiene_motor` se **derivan del motor** en cada "
                         "lectura (regla 3): no son columnas.\n\n"
+                        "**v2.85.2**: por default solo devuelve solicitudes "
+                        "`id_modalidad=1` (Ayuda Humanitaria). UMEE (2) y "
+                        "Rehabilitación (3/4) tienen sus APIs propias "
+                        "(`/rida/umee/expedientes`, `/rida/solicitudes?id_modalidad=3`). "
+                        "Para ver todas mezcladas (auditoría): `?todas_modalidades=true`.\n\n"
                         "- `limit`: cantidad a devolver (los más recientes primero).\n"
                         "- `skip`: desplazamiento.\n"
                         "- `todos=true`: devuelve todo sin paginar (lotes/KPIs).\n"
@@ -114,7 +119,8 @@ def listar_expedientes(
     estado: str | None = Query(None, description="Código de cat_estado_rida (ej. EN_APROBACION)"),
     id_municipio: int | None = Query(None, description="Filtrar por municipio"),
     id_departamento: int | None = Query(None, description="Filtrar por departamento"),
-    id_modalidad: int | None = Query(None, description="Filtrar por modalidad"),
+    id_modalidad: int | None = Query(None, description="(deprecated en AH: siempre 1) Si viene distinto de 1 sin todas_modalidades=true, devuelve 422"),
+    todas_modalidades: bool = Query(False, description="v2.85.2: true = ver UMEE/Rehabilitación mezcladas (auditoría). Ignora id_modalidad."),
     tipo_evento: str | None = Query(None, description="Filtrar por tipo de evento (texto)"),
     fecha_desde: str | None = Query(None, description="Fecha desde (YYYY-MM-DD)"),
     fecha_hasta: str | None = Query(None, description="Fecha hasta (YYYY-MM-DD)"),
@@ -127,7 +133,8 @@ def listar_expedientes(
 ):
     filtros = {k: v for k, v in {
         "estado": estado, "id_municipio": id_municipio, "id_departamento": id_departamento,
-        "id_modalidad": id_modalidad, "tipo_evento": tipo_evento,
+        "id_modalidad": id_modalidad, "todas_modalidades": todas_modalidades,
+        "tipo_evento": tipo_evento,
         "fecha_desde": fecha_desde, "fecha_hasta": fecha_hasta, "q": q,
     }.items() if v is not None}
     user_scope: dict = {}
