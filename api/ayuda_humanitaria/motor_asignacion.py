@@ -226,6 +226,7 @@ def calcular_necesidades_desde_kits(db: Session, *, id_evento_rida: int,
                                     id_kit_forzado: int | None = None,
                                     resolucion_kit: str = "AUTOMATICA",
                                     prioridad_por_defecto: int = 2,
+                                    prioridad_por_perfil: dict[str, int] | None = None,
                                     con_desglose_personas: bool = False) -> dict:
     """Etapa 1. NO persiste. Devuelve el requerimiento calculado por RIDA y
     disgregado por localidad (perfil vulnerable, prioridad, articulo).
@@ -233,6 +234,11 @@ def calcular_necesidades_desde_kits(db: Session, *, id_evento_rida: int,
     resolucion_kit:
         AUTOMATICA  -> por cada familia se resuelve el kit aplicable.
         EXPLICITO   -> se usa id_kit_forzado para todas las familias del scope.
+
+    prioridad_por_perfil (opcional, v2.85.1): mapa {perfil -> prioridad 1..3}.
+    Si una familia tiene un perfil vulnerable listado, la prioridad de sus
+    lineas pasa a ser MIN(prioridad_por_defecto, min(perfiles_presentes)).
+    La priorizacion por perfil NUNCA sube una prioridad por encima del default.
     """
     filtros: dict = {"id_evento": id_evento_rida}
     where_extra = ""
@@ -297,6 +303,22 @@ def calcular_necesidades_desde_kits(db: Session, *, id_evento_rida: int,
         if conteos["TODOS"] == 0:
             familias_sin_integrantes.append(id_fam)
 
+        # v2.85.1: prioridad por perfil vulnerable (nunca sube por encima
+        # del default; solo baja el numero = prioriza mas).
+        prioridad_familia = int(prioridad_por_defecto)
+        motivo_prioridad = "DEFAULT"
+        if prioridad_por_perfil and perfiles:
+            candidatos = []
+            for pf in perfiles:
+                pv = prioridad_por_perfil.get(pf)
+                if pv is not None and 1 <= int(pv) <= 3:
+                    candidatos.append(int(pv))
+            if candidatos:
+                derivada = min(candidatos)
+                if derivada < prioridad_familia:
+                    prioridad_familia = derivada
+                    motivo_prioridad = "DERIVADA_VULNERABLE"
+
         loc_key = int(fam["id_edan_localidad"] or 0)
         loc = localidades.setdefault(loc_key, {
             "id_edan_localidad": fam["id_edan_localidad"],
@@ -346,7 +368,8 @@ def calcular_necesidades_desde_kits(db: Session, *, id_evento_rida: int,
                 "kit_codigo": kit_info.get("codigo"),
                 "kit_nombre": kit_info.get("nombre"),
                 "kit_version": kit_info.get("version"),
-                "prioridad": int(prioridad_por_defecto),
+                "prioridad": prioridad_familia,
+                "motivo_prioridad": motivo_prioridad,
                 "score_vulnerabilidad": score,
                 "perfil_vulnerables": perfiles,
                 "resaltar": bool(perfiles),
@@ -465,10 +488,13 @@ def calcular_necesidades_desde_kits(db: Session, *, id_evento_rida: int,
             "resolucion_kit": resolucion_kit,
             "id_kit_forzado": id_kit_forzado,
             "prioridad_por_defecto": prioridad_por_defecto,
+            "prioridad_por_perfil": prioridad_por_perfil,
             "id_categoria_ayuda": id_categoria_ayuda,
             "fuente_orden": "familia -> kit aplicable (MUNICIPAL->ZONA->DEPARTAMENTAL->NACIONAL)",
             "unidad_base": "POR_FAMILIA=1x, POR_PERSONA=cantidad_base x personas_elegibles",
             "redondeo": "ceil",
+            "regla_prioridad": ("min(default, min(perfiles_presentes)) si "
+                                  "prioridad_por_perfil; si no, default fijo"),
         },
         "totales": {
             "familias": total_familias, "personas": total_personas,
@@ -671,6 +697,7 @@ def ejecutar_asignacion(db: Session, *, id_solicitud: int, id_evento_rida: int,
 
     # Cache score/perfiles por familia
     score_cache: dict[int, tuple[int, list[str]]] = {}
+    conteos_cache: dict[int, dict[str, int]] = {}
 
     # Lineas de asignacion ordenadas
     lineas = []
@@ -678,7 +705,9 @@ def ejecutar_asignacion(db: Session, *, id_solicitud: int, id_evento_rida: int,
         fam = int(n["id_familia"])
         if fam not in score_cache:
             score_cache[fam] = score_vulnerabilidad_familia(db, fam)
+            conteos_cache[fam] = contar_por_condicion(db, fam)
         score, perfiles = score_cache[fam]
+        conteos_fam = conteos_cache[fam]
 
         id_art = n.get("id_articulo")
         requerido = float(n.get("cantidad") or 0)
@@ -848,6 +877,11 @@ def ejecutar_asignacion(db: Session, *, id_solicitud: int, id_evento_rida: int,
         for pf in (l.get("perfil_vulnerables") or []):
             if pf in loc["perfiles_familias"]:
                 loc["perfiles_familias"][pf].add(l["id_familia"])
+            # v2.85.1: contar personas unicas por perfil en la localidad
+            # (se suma 1 vez por familia, no por linea)
+            if l["id_familia"] not in loc.setdefault("_fam_seen_pf", {}).get(pf, set()):
+                loc["_fam_seen_pf"].setdefault(pf, set()).add(l["id_familia"])
+                loc["perfiles_personas"][pf] += int(conteos_cache.get(l["id_familia"], {}).get(pf, 0))
 
         # por_articulo dentro de la localidad
         k = int(l["id_articulo"] or 0)
@@ -958,6 +992,7 @@ def ejecutar_asignacion(db: Session, *, id_solicitud: int, id_evento_rida: int,
                 "personas": int(loc["perfiles_personas"].get(pf) or 0),
                 "resaltar": len(loc["perfiles_familias"][pf]) > 0,
             })
+        loc.pop("_fam_seen_pf", None)
 
         prioridades = []
         for pr in (1, 2, 3):

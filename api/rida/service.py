@@ -1092,9 +1092,13 @@ def sync_ubicacion(db: Session, data: dict) -> dict:
 
 def sync_empadronamiento(db: Session, payload: dict, uid: int) -> dict:
     """Push batch del empadronamiento. El lote nunca falla completo: cada ítem
-    se procesa por separado y los errores se recogen en la lista `errores`."""
+    se procesa por separado y los errores se recogen en la lista `errores`.
+
+    v2.85.1: procesa tambien `necesidades` (con `prioridad`) en la misma
+    transaccion, DESPUES de familias/integrantes para que puedan referenciar
+    `uuid_familia`/`id_familia_off` creadas en el mismo lote."""
     out = {"formularios": [], "familias": [], "integrantes": [],
-           "ubicaciones": [], "errores": []}
+           "ubicaciones": [], "necesidades": [], "errores": []}
 
     for f in payload.get("formularios") or []:
         try:
@@ -1123,6 +1127,18 @@ def sync_empadronamiento(db: Session, payload: dict, uid: int) -> dict:
         except HTTPException as e:
             out["errores"].append({"tipo": "ubicacion", "id": u.get("id_ubicacion_off"),
                                    "aplicado": False, "detalle": e.detail})
+
+    # v2.85.1: necesidades con prioridad (usa sync_necesidades ya probado).
+    necesidades_payload = payload.get("necesidades") or []
+    if necesidades_payload:
+        from .necesidades import service as _nec
+        res = _nec.sync_necesidades(db, necesidades_payload, uid)
+        out["necesidades"] = res.get("necesidades") or []
+        for err in res.get("errores") or []:
+            out["errores"].append({"tipo": "necesidad",
+                                    "id": err.get("uuid_necesidad") or err.get("id_necesidad_off"),
+                                    "aplicado": False,
+                                    "detalle": err.get("error") or err.get("detalle")})
 
     return out
 

@@ -35,24 +35,40 @@ El servidor **nunca genera** estos identificadores: solo los recibe y resuelve. 
 
 ### 2.1 RIDA
 
-| Método y ruta | Fichero | Contenido |
-|---|---|---|
-| `POST /api/v2/rida/empadronamiento/sync` | `api/rida/router.py:572` | Lote de **formularios, familias, integrantes y ubicaciones** |
-| `POST /api/v2/rida/necesidades/sync` | `api/rida/necesidades/router.py:391` | Lote de **necesidades** |
+| `POST /api/v2/rida/empadronamiento/sync` | `api/rida/router.py:572` | Lote de **formularios, familias, integrantes, ubicaciones y necesidades** (v2.85.1) |
+| `POST /api/v2/rida/necesidades/sync` | `api/rida/necesidades/router.py:391` | Lote de **necesidades** (ruta dedicada, equivalente al bloque `necesidades` del sync unificado) |
 | `GET /api/v2/almacenes/entregas/sync/pull` | `api/almacenes/router.py` | PECOSAs despachadas con pendientes por familia |
 | `POST /api/v2/almacenes/entregas/sync/push` | `api/almacenes/router.py` | Lote de entregas por familia idempotente por `local_uuid` |
 | `POST /api/v2/almacenes/evidencias/offline` | `api/almacenes/router.py` | Subida de evidencia por archivo, idempotente por `local_uuid_evidencia` |
 
-**Payload de empadronamiento** (`EmpadronamientoSyncIn`, `api/rida/schemas.py:213`):
+**Payload de empadronamiento** (`EmpadronamientoSyncIn`, `api/rida/schemas.py:216`):
 
 ```json
 {
   "formularios": [ { "id_edan_localidad": 42, "id_estado": 1, ... } ],
   "familias":    [ { "id_familia_off": "fam-uuid-1", "id_edan_localidad": 42, ... } ],
   "integrantes": [ { "id_integrante_off": "int-uuid-1", "id_familia_off": "fam-uuid-1", ... } ],
-  "ubicaciones": [ { "id_ubicacion_off": "ubi-uuid-1", "id_familia_off": "fam-uuid-1", ... } ]
+  "ubicaciones": [ { "id_ubicacion_off": "ubi-uuid-1", "id_familia_off": "fam-uuid-1", ... } ],
+  "necesidades": [
+    { "uuid_necesidad": "...", "id_necesidad_off": "nec-1",
+      "uuid_familia": "misma que la familia arriba",
+      "id_categoria_ayuda": 12, "id_articulo": 15,
+      "cantidad": 20, "prioridad": 1, "estado": false }
+  ]
 }
 ```
+
+**v2.85.1**: el campo `necesidades` es opcional y se procesa DESPUÉS de
+familias/integrantes para que puedan referenciar familias recién creadas en el
+mismo lote (vía `uuid_familia` o `id_familia_off`). Mismo contrato que
+`POST /rida/necesidades/sync`. Cada fila llega con `prioridad` explícita (1=alta,
+2=media, 3=baja) marcada por el UGR en campo, y queda con `fuente='manual'` en
+BD. Al ejecutar el motor de asignación v2.85 (o `POST /kits/calcular-necesidades
+{persistir_en_necesidad:true}`), las filas `fuente='manual'` **no se
+sobrescriben** salvo `forzar_manual=true`, y el orden del plan respeta esa
+prioridad primero (1→3). Si el UGR no marcó prioridad, el motor puede deducirla
+del perfil vulnerable con `prioridad_por_perfil` (ver `MOTOR_ASIGNACION_NECESIDADES.md`
+§2).
 
 Reglas de resolución (`api/rida/service.py:952-1046`):
 

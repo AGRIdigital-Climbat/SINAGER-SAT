@@ -218,6 +218,14 @@ class EmpadronamientoSyncIn(BaseModel):
     familias: list[FamiliaCreate] = Field(default_factory=list)
     integrantes: list[IntegranteNested] = Field(default_factory=list)
     ubicaciones: list[UbicacionFamiliaNested] = Field(default_factory=list)
+    # v2.85.1: sync unificado. El operador puede subir las necesidades junto
+    # con el empadronamiento. Se procesan DESPUES de familias (para resolver
+    # uuid_familia / id_familia_off del mismo lote).
+    necesidades: list = Field(default_factory=list,
+        description="Lista opcional de necesidades con prioridad (1 alta / "
+                    "2 media / 3 baja). Se sincronizan tras familias e "
+                    "integrantes. Mismo contrato que NecesidadSyncIn "
+                    "(POST /rida/necesidades/sync).")
 
 
 # ============================================================================

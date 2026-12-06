@@ -14,6 +14,9 @@
 - **Fecha**: 2026-12-05.
 - **Dependencias**: v2.84.0 (tablas `cat_kit`, `plan_asignacion*`, `solicitud_apoyo*`,
   `parametro_prioridad`, `necesidad.id_kit/personas_base/regla_calculo`).
+- **v2.85.1** (hotfix sin migración, se aplica sobre v2.85.0): sync unificado
+  de necesidades en `POST /rida/empadronamiento/sync` + campo `prioridad_por_perfil`
+  en `POST /kits/calcular-necesidades`.
 
 ## 2. Objetivo y decisiones
 
@@ -524,3 +527,136 @@ Por eso el dump previo **es obligatorio** antes de aplicar v2.85.0 en el gemelo.
   en las sub-listas pero no a nivel global).
 - PENDIENTE (v2.86): eliminar `rida.cat_modalidad.tiene_motor_calculo` y
   cualquier referencia residual.
+
+---
+
+## 12. v2.85.1 — sync unificado de necesidades + prioridad derivable
+
+**Sin migración BD** (aprovecha columnas ya existentes de v2.84/v2.85.0:
+`necesidad.prioridad CHECK IN (1,2,3)`, `necesidad.fuente IN ('manual','motor')`).
+
+### Cambios de código
+
+- **`api/rida/schemas.py:EmpadronamientoSyncIn`** — añadido campo opcional
+  `necesidades: list = []`. `id_necesidad_off`, `uuid_necesidad`,
+  `uuid_familia`, `id_familia_off`, `id_articulo`, `id_categoria_ayuda`,
+  `cantidad`, `prioridad` (1..3, default 3), `estado`, `justificacion`.
+- **`api/rida/service.py:sync_empadronamiento`** — después de procesar
+  `familias/integrantes/ubicaciones`, itera `payload.get("necesidades")` y
+  delega en `api.rida.necesidades.service.sync_necesidades` dentro de la MISMA
+  transacción. Los errores se acumulan en `out["errores"]` con
+  `{"tipo":"necesidad", ...}`. El bloque `out` añade clave `"necesidades": []`
+  con las filas aplicadas.
+- **`api/ayuda_humanitaria/motor_asignacion.py:calcular_necesidades_desde_kits`** —
+  nuevo parámetro `prioridad_por_perfil: dict[str, int] | None`. La prioridad de
+  cada familia es `min(prioridad_por_defecto, min(prioridad_por_perfil[p] for p
+  in perfiles_presentes))` — nunca sube por encima del default. Cada línea ahora
+  lleva `"motivo_prioridad": "DEFAULT" | "DERIVADA_VULNERABLE"`.
+- **`api/ayuda_humanitaria/service.py:calcular_necesidades_desde_kits`** (wrapper)
+  y **`reporte_que_se_necesita`** — aceptan `prioridad_por_perfil` en el body/filtros.
+- **`api/ayuda_humanitaria/schemas.py:CalcularNecesidadesRequest`** — añade
+  `prioridad_por_perfil: dict[str, int] | None = None` con la descripción.
+- **`api/ayuda_humanitaria/service.py:_persistir_plan`** — el INSERT en
+  `plan_asignacion_detalle` ahora incluye `perfil_vulnerables CAST(:perf AS jsonb)`
+  para trazabilidad (el array `[perfil1, perfil2, ...]` detectado en
+  empadronamiento).
+- **`api/ayuda_humanitaria/motor_asignacion.py:ejecutar_asignacion`** — el eje
+  `por_perfil_vulnerable` del reporte 2 ahora cuenta también `personas` (unique
+  por familia, no por línea), no sólo `familias`. Se apoya en
+  `conteos_cache[fam]` que ya venía de la Etapa 1.
+
+### APIs afectadas (contratos extendidos, no rotos)
+
+| Método | Ruta | Cambio |
+|---|---|---|
+| POST | `/api/v2/rida/empadronamiento/sync` | Body: añade campo `necesidades: [...]`. Salida: `data.necesidades:[...]` |
+| POST | `/api/v2/ayuda-humanitaria/kits/calcular-necesidades` | Body: `prioridad_por_perfil` opcional |
+| GET | `/api/v2/ayuda-humanitaria/reportes/que-se-necesita/{id}` | Query: `prioridad_por_perfil` opcional (pasado como JSON string) |
+| GET | `/api/v2/ayuda-humanitaria/reportes/que-puedo-entregar/{id}` | Salida: `por_localidad[].por_perfil_vulnerable[].personas` ya no es siempre 0 |
+
+### Ejemplo real v2.85.1 (dev 2026-12-05 22:50)
+
+Sync unificado (familias + integrantes + necesidades):
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{
+    "familias":[{"uuid_familia":"...", "id_familia_off":"FAM-UNIF-1",
+                 "id_formulario":39, "id_edan_localidad":325643}],
+    "integrantes":[{"uuid_integrante":"...", "id_integrante_off":"INT-1",
+                    "uuid_familia":"...", "sexo":"F","gestante_semanas":32}],
+    "necesidades":[{"uuid_necesidad":"...", "id_necesidad_off":"NEC-1",
+                    "uuid_familia":"...","id_categoria_ayuda":12,"id_articulo":15,
+                    "cantidad":20,"prioridad":1}]
+  }' \
+  http://localhost:8000/api/v2/rida/empadronamiento/sync
+# data.familias[0].aplicado=true
+# data.integrantes[0].aplicado=true
+# data.necesidades[0]: {uuid_necesidad, id_necesidad_off:"NEC-1", id_necesidad:401,
+#                        operacion:"CREATE"}
+# data.errores: []
+```
+
+Derivación por perfil:
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"id_evento_rida":15,"resolucion_kit":"EXPLICITO","id_kit_forzado":3,
+       "prioridad_por_perfil":{"GESTANTE":1,"NNA_0_5":1,"DISCAPACIDAD":1},
+       "persistir_en_necesidad":true}' \
+  http://localhost:8000/api/v2/ayuda-humanitaria/kits/calcular-necesidades
+# antes: motor prioridad 2 x24
+# despues: motor prioridad 1 x21, prioridad 2 x3
+# manuales intactas: 6 alta, 8 media, 7 baja
+```
+
+### Replicación v2.85.1
+
+1. `git pull origin actualizaciones` (incluye los commits v2.85.1; NO requiere
+   migración).
+2. `sudo systemctl restart sinagersat-api.service`.
+3. Verificar:
+   ```bash
+   TOKEN=$(curl -s -X POST -H "Content-Type: application/json" \
+     -d '{"usuario":"admin","contrasena":"..."}' \
+     http://localhost:8000/api/v2/auth/login | jq -r .data.access_token)
+   curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"id_evento_rida":15,"resolucion_kit":"EXPLICITO","id_kit_forzado":3,
+          "prioridad_por_perfil":{"GESTANTE":1,"NNA_0_5":1}}' \
+     http://localhost:8000/api/v2/ayuda-humanitaria/kits/calcular-necesidades \
+     | jq '.data.totales | {familias,requerido,perfiles:.perfiles_vulnerables_familias}'
+   ```
+   Debe devolver `prioridad_por_perfil` en `parametros` y las localidades con
+   `por_perfil_vulnerable[].personas` poblado.
+
+### Notas v2.85.1
+
+- **Sin migración**: todo se apoya en `necesidad.prioridad` (existe desde
+  v2.17.0) y el CHECK `fuente IN ('manual','motor')` (v2.85.0).
+- **Idempotencia del sync**: las necesidades del bloque se procesan con
+  `sync_necesidades` (idempotente por `uuid_necesidad`). Segundo sync con
+  mismo uuid → UPDATE, no CREATE duplicado.
+- **Orden**: las familias del mismo lote están disponibles para las
+  necesidades del mismo lote porque `sync_familia` corre antes y hace `commit`.
+- **Prioridad manual no se toca**: si el UGR marcó `prioridad=1` en el sync y
+  después el operador nacional ejecuta `calcular-necesidades
+  {prioridad_por_perfil:{...}, persistir_en_necessity:true}`, la fila
+  `fuente='manual'` se conserva intacta.
+
+### Rollback v2.85.1
+
+```bash
+git revert HEAD  # o el hash correspondiente
+sudo systemctl restart sinagersat-api.service
+```
+
+Sin migración: no toca BD, se revierte limpiamente.
+
+## 13. Control de cambios del paquete
+
+| Fecha | Versión | Cambios |
+|---|---|---|
+| 2026-12-05 | v2.85.0 | Motor único (kit geográfico × empadronamiento), DROP motores viejos, zonas A3, gate `plan_asignacion_vigente`, reportes `que-se-necesita` / `que-puedo-entregar`. |
+| 2026-12-05 | v2.85.1 | Sync unificado de necesidades en `POST /rida/empadronamiento/sync`; campo `prioridad_por_perfil` en `calcular-necesidades` (deriva prioridad sin pisar manual); `perfil_vulnerables` persistido en plan_asignacion_detalle; `personas` por perfil en reporte 2. |
+

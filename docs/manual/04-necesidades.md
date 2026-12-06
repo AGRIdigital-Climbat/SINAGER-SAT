@@ -103,6 +103,28 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 > `unidad_de_medida` **no se envía** en las necesidades: se toma del artículo (`cat_articulo`), que a su vez se valida contra el catálogo `cat_unidad_medida` (campo de solo lectura en la respuesta).
 
+### Prioridad (1 alta / 2 media / 3 baja)
+
+La **prioridad la marca el UGR en campo** al registrar la necesidad (1=alta,
+2=media, 3=baja, default 3). Es el criterio que **ordena el motor de asignación
+v2.85** (Ley 602 art.5.1 "prioridad en la protección de la vida"). No se
+deriva automáticamente: si el UGR no la marca, la necesidad queda como 3.
+
+**v2.85.1** — dos vías para registrar necesidades con prioridad:
+
+- **Directa** (una a una, online): `POST /rida/necesidades/familias/{id}/necesidades`.
+- **Unificada offline** (en lote, desde la app): `POST /rida/empadronamiento/sync`
+  con el bloque `necesidades:[{uuid_familia, id_categoria_ayuda, id_articulo,
+  cantidad, prioridad, estado, justificacion}]`. Sube la familia + integrantes
+  + necesidades en una sola transacción. Ver `docs/03-offline-y-sincronizacion.md`
+  §Sync.
+
+Cuando el motor `POST /kits/calcular-necesidades {persistir_en_necesidad:true}`
+corre, **no pisa** las filas `fuente='manual'` creadas por el UGR. Opcionalmente
+puede **derivar** la prioridad de las filas `fuente='motor'` según el perfil
+vulnerable de la familia (`prioridad_por_perfil: {"GESTANTE":1,"NNA_0_5":1,...}`).
+Ver `MOTOR_ASIGNACION_NECESIDADES.md` §2.
+
 ## 5. Consultar y modificar
 
 | Endpoint | Uso |

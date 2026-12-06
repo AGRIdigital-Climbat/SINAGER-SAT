@@ -161,7 +161,16 @@ class CalcularNecesidadesRequest(BaseModel):
     id_categoria_ayuda: int | None = None
     id_kit_forzado: int | None = None
     resolucion_kit: Literal['AUTOMATICA','EXPLICITO'] = 'AUTOMATICA'
-    prioridad_por_defecto: int = Field(2, ge=1, le=3)
+    prioridad_por_defecto: int = Field(2, ge=1, le=3,
+        description="Prioridad por defecto de la necesidad generada (1 alta, "
+                    "2 media, 3 baja).")
+    prioridad_por_perfil: dict[str, int] | None = Field(None,
+        description="v2.85.1: mapa {perfil_vulnerable -> prioridad 1..3}. Si "
+                    "la familia tiene ese perfil, la prioridad de sus lineas "
+                    "baja al minimo entre los presentes y el default. Ej: "
+                    '{"GESTANTE":1,"NNA_0_5":1,"DISCAPACIDAD":1,"ADULTO_MAYOR":2}. '
+                    "Perfiles validos: GESTANTE, LACTANTE, NNA_0_5, NNA_6_17, "
+                    "ADULTO_MAYOR, DISCAPACIDAD, ENFERMEDAD_CRONICA, JEFE_HOGAR_FEM.")
     con_desglose_personas: bool = False
     incluir_familias: bool = True
     limit_familias: int = Field(20, ge=1, le=500)

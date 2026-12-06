@@ -1235,10 +1235,11 @@ def _persistir_plan(db: Session, id_solicitud: int, id_evento_rida: int, resulta
             INSERT INTO rida.plan_asignacion_detalle
                 (id_plan, id_necesidad, id_familia, id_edan_localidad, localidad, id_articulo, id_kit,
                  prioridad_necesidad, score_vulnerabilidad, personas_base, requerido, atendido_previo,
-                 brecha, asignado, faltante, id_almacen, nivel_origen, estado_linea, motivo_faltante)
+                 brecha, asignado, faltante, id_almacen, nivel_origen, estado_linea, motivo_faltante,
+                 perfil_vulnerables)
             VALUES (:id_plan, :id_necesidad, :id_familia, :id_edan_localidad, :localidad, :id_articulo, :id_kit,
                  :prioridad, :score, :personas, :requerido, :atendido, :brecha, :asignado, :faltante,
-                 :id_almacen, :nivel, :estado, :motivo)
+                 :id_almacen, :nivel, :estado, :motivo, CAST(:perf AS jsonb))
         """), {"id_plan": id_plan, "id_necesidad": l.get("id_necesidad"), "id_familia": l.get("id_familia"),
                "id_edan_localidad": l.get("id_edan_localidad"), "localidad": l.get("localidad"),
                "id_articulo": l.get("id_articulo"), "id_kit": l.get("id_kit"),
@@ -1247,7 +1248,8 @@ def _persistir_plan(db: Session, id_solicitud: int, id_evento_rida: int, resulta
                "atendido": l.get("atendido_previo"), "brecha": l.get("brecha"),
                "asignado": l.get("asignado"), "faltante": l.get("faltante"),
                "id_almacen": l.get("id_almacen"), "nivel": l.get("nivel_origen", "SIN_COBERTURA"),
-               "estado": l.get("estado_linea", "PENDIENTE"), "motivo": l.get("motivo_faltante")})
+               "estado": l.get("estado_linea", "PENDIENTE"), "motivo": l.get("motivo_faltante"),
+               "perf": json.dumps(l.get("perfil_vulnerables") or [])})
 
     for ap in resultado.get("solicitudes_apoyo", []):
         cab = _row(db, """
@@ -1642,6 +1644,7 @@ def calcular_necesidades_desde_kits(db: Session, body: dict, user: dict | None =
         id_kit_forzado=body.get("id_kit_forzado"),
         resolucion_kit=body.get("resolucion_kit") or "AUTOMATICA",
         prioridad_por_defecto=int(body.get("prioridad_por_defecto") or 2),
+        prioridad_por_perfil=body.get("prioridad_por_perfil"),
         con_desglose_personas=bool(body.get("con_desglose_personas")),
     )
     escritas = 0
@@ -1882,6 +1885,7 @@ def reporte_que_se_necesita(db: Session, id_evento_rida: int, filtros: dict, use
         resolucion_kit=filtros.get("resolucion_kit") or "AUTOMATICA",
         id_kit_forzado=filtros.get("id_kit_forzado"),
         prioridad_por_defecto=int(filtros.get("prioridad_por_defecto") or 2),
+        prioridad_por_perfil=filtros.get("prioridad_por_perfil"),
         con_desglose_personas=bool(filtros.get("con_desglose_personas")),
     )
     r = _paginar_reporte(r, filtros)

@@ -122,6 +122,7 @@ Body completo:
   "id_kit_forzado": null,         // si EXPLICITO, fuerza este kit
   "resolucion_kit": "AUTOMATICA", // AUTOMATICA | EXPLICITO
   "prioridad_por_defecto": 2,     // 1|2|3
+  "prioridad_por_perfil": null,   // v2.85.1 opcional: {"GESTANTE":1,"NNA_0_5":1,...}
   "con_desglose_personas": false,
   "incluir_familias": true,
   "limit_familias": 20, "limit_articulos": 50, "todos": false,
@@ -129,6 +130,36 @@ Body completo:
   "forzar_manual": false
 }
 ```
+
+### Priorización (v2.85.1)
+
+`prioridad_por_perfil` es un **mapa opcional** perfil → prioridad (1..3):
+
+```json
+{
+  "GESTANTE": 1,
+  "NNA_0_5": 1,
+  "DISCAPACIDAD": 1,
+  "ADULTO_MAYOR": 2
+}
+```
+
+Para cada familia, si al menos un integrante tiene alguno de esos perfiles
+detectado en el empadronamiento, la prioridad de sus líneas pasa a ser:
+
+```
+prioridad = min(prioridad_por_defecto, min(prioridad_por_perfil[p] for p in presentes))
+```
+
+**Nunca sube** una prioridad por encima del default: solo la hace más urgente.
+
+Ejemplo: default 2, familia con gestante → `min(2, 1) = 1` (alta).
+Familia sin ningún perfil mapeado → 2 (default).
+
+La prioridad marcada manualmente por el UGR en `POST /rida/empadronamiento/sync`
+o `POST /rida/necesidades/familias/{id}/necesidades` **no se toca**: el motor
+sólo escribe filas `fuente='motor'`. Las `fuente='manual'` se conservan salvo
+`forzar_manual=true`.
 
 **Fórmula por línea del BOM**:
 ```
@@ -575,9 +606,97 @@ curl -H "$B" "$BASE/asignacion/solicitudes-apoyo?estado=PENDIENTE&id_plan=$PLAN"
 - PENDIENTE: parametrizar capacidad de camión/volumen (hoy 3.5 t / 20 m³
   hardcoded en `plan_abastecimiento_rida`).
 
-## 13. Control de cambios
+## 13. Sincronización unificada (v2.85.1)
+
+Desde v2.85.1, `POST /api/v2/rida/empadronamiento/sync` (sync offline batch)
+acepta el bloque **`necesidades`** junto con `formularios/familias/integrantes/
+ubicaciones`. Permite que el UGR en campo suba en **una sola transacción**:
+la familia, sus integrantes con condiciones, y las necesidades priorizadas.
+
+```json
+POST /api/v2/rida/empadronamiento/sync
+{
+  "formularios": [...],
+  "familias": [
+    {"uuid_familia":"...", "id_familia_off":"FAM-001", "id_formulario":39, "id_edan_localidad":325643, "n_integrantes":3}
+  ],
+  "integrantes": [
+    {"uuid_integrante":"...", "id_integrante_off":"INT-001", "uuid_familia":"...",
+     "nombres":"Ana","apellidos":"X","sexo":"F","fecha_nacimiento":"1990-01-01",
+     "es_jefe":true, "gestante_semanas":28},
+    {"uuid_integrante":"...", "id_integrante_off":"INT-002", "uuid_familia":"...",
+     "nombres":"Bebé","apellidos":"X","sexo":"F","fecha_nacimiento":"2025-06-10",
+     "lactante_meses":6}
+  ],
+  "ubicaciones": [...],
+  "necesidades": [
+    {
+      "uuid_necesidad": "...", "id_necesidad_off": "NEC-001",
+      "uuid_familia": "misma que la familia arriba",
+      "id_categoria_ayuda": 12, "id_articulo": 15,
+      "cantidad": 20,
+      "prioridad": 1,
+      "estado": false,
+      "justificacion": "Perdieron la cocina por inundación"
+    }
+  ]
+}
+```
+
+**Orden de procesamiento garantizado**: `formularios → familias → integrantes
+→ ubicaciones → necesidades`. Por eso las `necesidades` del mismo lote pueden
+referenciar a familias recién creadas vía `uuid_familia` o `id_familia_off`
+(resueltos en la misma transacción).
+
+**Respuesta**: `{success, message, data: {formularios:[...], familias:[...],
+integrantes:[...], ubicaciones:[...], necesidades:[{uuid_necesidad,
+id_necesidad_off, id_necesidad, aplicado:true, operacion:'CREATE'|'UPDATE'}],
+errores:[{tipo:'necesidad', id, aplicado:false, detalle}]}}`
+
+**Semántica**:
+- Cada ítem se procesa individualmente; el lote nunca falla completo.
+- Idempotencia por `uuid_necesidad` (preferido) o `id_necesidad_off`
+  (retro-compatibilidad). Segundo sync con mismo uuid → UPDATE (conserva
+  `id_necesidad`, cambia `prioridad`/`cantidad`/`estado`).
+- Las necesidades subidas por esta vía quedan con `fuente='manual'` (marca que
+  el operador las puso explícitamente), y por eso **no** son sobrescritas por
+  `POST /kits/calcular-necesidades {persistir_en_necesidad:true}` salvo que
+  se mande `forzar_manual=true`.
+
+### Flujo recomendado para el UGR en campo
+
+1. **Empadronar** la familia (3 integrantes: gestante, lactante, adulto).
+2. **Registrar necesidades** con prioridad explícita:
+   - "Arroz 20 kg, prioridad **1** (alta) — cocinaron, perdieron todo".
+   - "Frazadas 6 u, prioridad **2** (media) — noche fría pero no urgente".
+   - "Carpas 1 u, prioridad **1** (alta) — la casa se cayó".
+3. **Subir todo** en un solo `POST /rida/empadronamiento/sync`.
+4. Al día siguiente en escritorio, la VIDECI ejecuta
+   `POST /kits/calcular-necesidades {id_evento_rida, persistir_en_necesidad:true,
+   prioridad_por_perfil:{...}}` → genera **las que faltan por kit** (complementa,
+   no reemplaza las manuales).
+5. `GET /reportes/que-se-necesita/{id_evento_rida}` → ve todas las familias
+   priorizadas, vulnerables resaltados, disgregado por localidad.
+6. `GET /reportes/que-puedo-entregar/{id_evento_rida}?nivel_almacen=MUNICIPAL`
+   → compara con stock y ve la brecha propia.
+7. `POST /expedientes/{id}/asignacion/confirmar` → plan + solicitud de apoyo.
+
+### Ejemplo mínimo de sync con prioridad
+
+```bash
+UUID_FAM=$(uuidgen); UUID_NEC=$(uuidgen)
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d "{
+    \"familias\":[{\"uuid_familia\":\"$UUID_FAM\",\"id_familia_off\":\"OFF-1\",\"id_formulario\":39,\"id_edan_localidad\":325643,\"n_integrantes\":1}],
+    \"necesidades\":[{\"uuid_necesidad\":\"$UUID_NEC\",\"uuid_familia\":\"$UUID_FAM\",\"id_categoria_ayuda\":12,\"id_articulo\":15,\"cantidad\":20,\"prioridad\":1}]
+  }" \
+  http://localhost:8000/api/v2/rida/empadronamiento/sync | jq '.data.necesidades'
+```
+
+## 14. Control de cambios
 
 | Fecha | Versión | Cambios |
 |---|---|---|
 | 2026-12-05 | v2.84.0 | Primer motor need-driven con asignación por prioridad + multinivel. Tablas `cat_kit`, `plan_asignacion*`, `solicitud_apoyo*`, `parametro_prioridad`. |
 | 2026-12-05 | v2.85.0 | **Un motor único**. `cat_kit` geográfico (A3) + `cat_zona_geografica` + `cat_zona_municipio` + `unidad_base` POR_PERSONA/POR_FAMILIA. DROP `regla_calculo_kit`, `regla_necesidad`, `solicitud_articulo`, `ejecucion_calculo*`. Gate workflow `plan_asignacion_vigente`. Nuevos: `POST /kits/calcular-necesidades`, `GET /reportes/que-se-necesita`, `GET /reportes/que-puedo-entregar`, `GET /reportes/rida/{id}/localidades`, `GET/POST/PUT/DELETE /zonas-geograficas`. Salida reorganizada: **RIDA → localidad → artículo/perfil/prioridad**. |
+| 2026-12-05 | v2.85.1 | **Sync unificado** del empadronamiento offline: `POST /rida/empadronamiento/sync` ahora procesa `necesidades` (con prioridad) en el mismo lote (después de familias/integrantes). **Prioridad derivable**: `POST /kits/calcular-necesidades` acepta `prioridad_por_perfil` (mapa perfil→1..3); `prioridad = min(default, min(perfiles_presentes))`. Las filas `fuente='manual'` **nunca** se sobreescriben sin `forzar_manual`. Reporte 2 expone `personas` por perfil vulnerable en `por_perfil_vulnerable`. Sin migración BD (todo se apoya en columnas existentes de v2.85.0). |
