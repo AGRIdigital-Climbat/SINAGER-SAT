@@ -72,3 +72,7 @@
 - Control de completitud documental delegado al frontend (por pedido); backend no bloquea por checklist al enviar ni en gate de nivel 1.
 - Rollback: revertir los 2 archivos y reiniciar API.
 - Pendiente: adaptar frontend de los 3 modales al nuevo orden (crear→subir→enviar→navegar) y dejar de iniciar desde bandeja.
+
+
+## Dump de datos (catálogos)
+- `cambios_replicacion/datos/catalogos_rida_kit_requisito_20261208.sql` (data-only, column-inserts): respaldo de `rida.cat_kit`, `rida.cat_kit_detalle`, `rida.cat_requisito` (incluye Formulario RIDA tipo 74, modalidades 1-4) + reset de secuencias. Solo catálogos; tablas transaccionales NO. Fuente de verdad = migración v2.83.0.

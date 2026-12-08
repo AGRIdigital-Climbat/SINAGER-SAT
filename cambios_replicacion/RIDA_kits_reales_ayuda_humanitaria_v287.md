@@ -121,3 +121,7 @@ curl -s "http://127.0.0.1:8000/api/v2/ayuda-humanitaria/kits?municipio=70101&tod
 - Cantidades son base operativa y deben validarse/ajustarse con la norma/tabla VIDECI vigente del operativo; se pueden editar por PUT /kits/{id} o re-ejecutando migración ajustada (idempotente).
 - Rollback preciso: `DELETE FROM rida.cat_kit_detalle WHERE id_kit IN (SELECT id_kit FROM rida.cat_kit WHERE codigo LIKE 'KAH-%'); DELETE FROM rida.cat_kit WHERE codigo LIKE 'KAH-%';` y restaurar manualmente los 2 ejemplos si se desea (o reinsertar sus valores previos). Preferible restaurar dump.
 - No se regeneró dump en esta sesión (cambio menor de datos semilla; regenerar con `bash despliegue/scripts/generar_dump.sh` si se quiere paquete de dump actualizado).
+
+
+## Dump de datos (catálogos)
+- `cambios_replicacion/datos/catalogos_rida_kit_requisito_20261208.sql` (data-only, column-inserts): respaldo de `rida.cat_kit`, `rida.cat_kit_detalle`, `rida.cat_requisito` + reset de secuencias. Solo catálogos (no tablas transaccionales). Fuente de verdad = migración v2.87.0 (+ v2.83.0 para requisito).
