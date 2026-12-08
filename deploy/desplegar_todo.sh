@@ -587,9 +587,12 @@ if command -v systemctl >/dev/null 2>&1 && [ "${EUID:-$(id -u)}" -eq 0 ]; then
     step 8 "Instalando unidades systemd de SINAGERSAT y MotorIA..."
     cp "$PROJECT_DIR/deploy/systemd/sinagersat-api.service" /etc/systemd/system/sinagersat-api.service 2>/dev/null || true
     cp "$PROJECT_DIR/deploy/systemd/motoria-embeddings.service" /etc/systemd/system/motoria-embeddings.service 2>/dev/null || true
+    cp "$PROJECT_DIR/deploy/systemd/sinagersat-verificar-llm.service" /etc/systemd/system/sinagersat-verificar-llm.service 2>/dev/null || true
+    cp "$PROJECT_DIR/deploy/systemd/sinagersat-verificar-llm.timer" /etc/systemd/system/sinagersat-verificar-llm.timer 2>/dev/null || true
     systemctl daemon-reload
     systemctl enable motoria-embeddings.service 2>/dev/null || true
-    ok "Unidades systemd instaladas"
+    systemctl enable --now sinagersat-verificar-llm.timer 2>/dev/null || true
+    ok "Unidades systemd instaladas (incluye verificador LLM)"
 else
     ok "Saltando instalacion de systemd (no es root o no hay systemctl)"
 fi

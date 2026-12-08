@@ -872,11 +872,7 @@ def enviar_expediente(db: Session, id_solicitud: int, id_usuario: int, user: dic
     if sol["etapa"] != "BORRADOR" and sol["etapa"] != "ENVIADA":
         raise HTTPException(status_code=409, detail=f"No se puede enviar a aprobación desde {sol['etapa']}")
 
-    if not _checklist_instancia1_umee(db, id_solicitud):
-        raise HTTPException(
-            status_code=409,
-            detail="El expediente UMEE exige el checklist de instancia 1 completo antes de enviarlo a aprobación",
-        )
+    # Documentos opcionales al inicio: control de checklist en frontend.
 
     db.execute(text("""
         UPDATE rida.solicitud

@@ -55,17 +55,7 @@ def gate_estado(db, id_solicitud: int, sol: dict, gate_code: str | None) -> tupl
     id_evento = sol.get("id_evento_rida")
 
     if gate_code == "checklist_instancia_1":
-        fila = _row(db, """
-            SELECT COUNT(*) AS total,
-                   COUNT(sd.id_solicitud_documento) AS completados
-            FROM rida.cat_requisito r
-            LEFT JOIN rida.solicitud_documento sd
-              ON sd.id_requisito = r.id_requisito
-             AND sd.id_solicitud = :id_solicitud AND sd.valido = TRUE
-            WHERE r.id_modalidad = :id_modalidad AND r.instancia = 1 AND r.es_documento = TRUE
-        """, {"id_solicitud": id_solicitud, "id_modalidad": sol["id_modalidad"]})
-        if not fila or fila["total"] == 0 or fila["completados"] < fila["total"]:
-            return False, "Falta checklist de instancia 1 completo"
+        # Documentos opcionales: el control de checklist lo realiza el frontend.
         return True, None
 
     if gate_code == "calculo_operativo":

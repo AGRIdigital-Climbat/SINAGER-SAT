@@ -1,0 +1,12 @@
+[Unit]
+Description=SINAGERSAT - Verificación periódica de proveedores LLM externos
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=prosuco
+Group=prosuco
+WorkingDirectory=/home/prosuco/SINAGERSAT/BaseData
+EnvironmentFile=/home/prosuco/SINAGERSAT/BaseData/.env
+ExecStart=/home/prosuco/SINAGERSAT/BaseData/venv/bin/python /home/prosuco/SINAGERSAT/BaseData/scripts/verificar_proveedores_llm.py

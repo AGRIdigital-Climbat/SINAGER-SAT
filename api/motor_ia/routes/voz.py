@@ -6,7 +6,7 @@ import json
 from ..core.stt import transcribir_audio
 from ..core.rag import buscar_cascada, deduplicar_fuentes
 from ..core.embeddings import generar_embedding
-from ..core.llm import generar_respuesta_stream, seleccionar_chunks_contexto
+from ..core.llm import generar_respuesta_stream, seleccionar_chunks_contexto, MAX_TOKENS_RESPUESTA
 from ..db.queries import registrar_uso_llm
 
 router = APIRouter(prefix="/voz", tags=["MotorIA > Voz"])
@@ -39,7 +39,7 @@ def voz_a_chat(audio: UploadFile = File(..., description="Archivo de audio (wav/
         raise HTTPException(status_code=400, detail="No se pudo transcribir el audio")
 
     embedding_pregunta = generar_embedding(texto)
-    chunks = buscar_cascada(embedding_pregunta, umbral=0.30, limite=45)
+    chunks = buscar_cascada(embedding_pregunta, umbral=0.30, limite=8)
 
     if not chunks:
         return {
@@ -49,8 +49,8 @@ def voz_a_chat(audio: UploadFile = File(..., description="Archivo de audio (wav/
             "fuentes": [],
         }
 
-    fuentes = deduplicar_fuentes(chunks)
-    chunks_para_llm = seleccionar_chunks_contexto(chunks, texto)
+    fuentes = deduplicar_fuentes(chunks)[:8]
+    chunks_para_llm = seleccionar_chunks_contexto(chunks[:8], texto, max_tokens=MAX_TOKENS_RESPUESTA, max_chunks=8)
 
     def event_stream():
         try:

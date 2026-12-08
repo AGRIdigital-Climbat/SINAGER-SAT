@@ -16,6 +16,7 @@ SELECT_USUARIO = """
     SELECT u.id_usuario, u.usuario, u.nombre, u.celular, u.carnet, u.comunidad,
            u.correo, u.cargo,
            u.id_departamento, u.id_provincia, u.id_municipio, u.id_rol, u.activo,
+           u.creado_en,
            d.id as d_id, d.codigo_ine as d_codigo_ine, d.nombre as d_nombre,
            p.id as p_id, p.codigo_ine as p_codigo_ine, p.nombre as p_nombre,
            m.id as m_id, m.codigo_ine as m_codigo_ine, m.nombre as m_nombre,
@@ -55,9 +56,20 @@ def _build_usuario(row):
 
 # ── USUARIOS ──
 
-def get_usuarios(db: Session, id_departamento: int | None = None, id_provincia: int | None = None,
-                 id_municipio: int | None = None, id_rol: int | None = None,
-                 skip: int = 0, limit: int = 50, todos: bool = False):
+def get_usuarios(
+    db: Session,
+    id_departamento: int | None = None,
+    id_provincia: int | None = None,
+    id_municipio: int | None = None,
+    id_rol: int | None = None,
+    skip: int = 0,
+    limit: int = 50,
+    todos: bool = False,
+    q: str | None = None,
+    activo: bool | None = None,
+    fecha_desde=None,
+    fecha_hasta=None,
+):
     conditions = []
     params = {}
     if id_departamento is not None:
@@ -72,6 +84,20 @@ def get_usuarios(db: Session, id_departamento: int | None = None, id_provincia: 
     if id_rol is not None:
         conditions.append("u.id_rol = :rol")
         params["rol"] = id_rol
+    if activo is not None:
+        conditions.append("u.activo = :activo")
+        params["activo"] = activo
+    if q:
+        conditions.append(
+            "(u.nombre ILIKE :q OR u.usuario ILIKE :q OR u.carnet ILIKE :q OR u.correo ILIKE :q OR u.cargo ILIKE :q OR u.comunidad ILIKE :q)"
+        )
+        params["q"] = f"%{q.strip()}%"
+    if fecha_desde is not None:
+        conditions.append("u.creado_en >= :fecha_desde")
+        params["fecha_desde"] = fecha_desde
+    if fecha_hasta is not None:
+        conditions.append("u.creado_en < (CAST(:fecha_hasta AS date) + interval '1 day')")
+        params["fecha_hasta"] = fecha_hasta
     where = " WHERE " + " AND ".join(conditions) if conditions else ""
     total = db.execute(
         text(f"SELECT COUNT(*) FROM usuarios.usuario u{where}"),
@@ -81,7 +107,7 @@ def get_usuarios(db: Session, id_departamento: int | None = None, id_provincia: 
     page = "" if todos else " LIMIT :limit OFFSET :skip"
     query_params = dict(params) if todos else {**params, "limit": limit, "skip": skip}
     rows = db.execute(
-        text(f"{SELECT_USUARIO}{where} ORDER BY u.id_usuario{page}"),
+        text(f"{SELECT_USUARIO}{where} ORDER BY u.creado_en DESC NULLS LAST, u.id_usuario DESC{page}"),
         query_params,
     ).mappings().all()
     return [_build_usuario(r) for r in rows], total

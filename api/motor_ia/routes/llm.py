@@ -200,32 +200,20 @@ def probar_proveedor(proveedor_id: int):
     if not internos:
         raise HTTPException(status_code=404, detail="Proveedor no encontrado")
     prov = internos[0]
+    from ..core.secrets import decrypt_secret
+    from ..core.llm import probar_conexion_proveedor
     try:
-        from ..core.secrets import decrypt_secret
-        from ..core.net import ensure_ipv4_preferred
-        from openai import OpenAI
-        import httpx
-        ensure_ipv4_preferred()
         apikey = decrypt_secret(prov["apikey"])
-        http_client = httpx.Client(timeout=30.0)  # trust_env=True: usa proxy del sistema si existe
-        client = OpenAI(api_key=apikey, base_url=prov["base_url"], timeout=30.0, http_client=http_client)
-        try:
-            client.chat.completions.create(
-                model=prov["modelo_base"],
-                messages=[{"role": "user", "content": "Responde unicamente con la palabra OK"}],
-                max_tokens=64,
-            )
-            estado = True
-            error = None
-        finally:
-            http_client.close()
     except Exception as e:
-        estado = False
-        detalle = repr(e)
-        causa = getattr(e, "__cause__", None) or getattr(e, "__context__", None)
-        if causa:
-            detalle += f" | causa: {type(causa).__name__}: {causa}"
-        error = f"{type(e).__name__}: {detalle}"
+        actualizar_estado_modelo_proveedor(proveedor_id, False)
+        return {
+            "proveedor_id": proveedor_id,
+            "nombre": prov["nombre"],
+            "estado_modelo": False,
+            "modelo_base": prov["modelo_base"],
+            "error": f"No se pudo descifrar apikey: {type(e).__name__}",
+        }
+    estado, error = probar_conexion_proveedor(prov["base_url"], apikey, prov["modelo_base"])
     actualizar_estado_modelo_proveedor(proveedor_id, estado)
     resp = {
         "proveedor_id": proveedor_id,
@@ -234,7 +222,7 @@ def probar_proveedor(proveedor_id: int):
         "modelo_base": prov["modelo_base"],
     }
     if error:
-        resp["error"] = str(error)[:500]
+        resp["error"] = error
     return resp
 
 

@@ -11,8 +11,8 @@ router = APIRouter(prefix="/chat", tags=["MotorIA > Chat"])
 
 
 class ChatRequest(BaseModel):
-    pregunta: str = Field(..., description="Pregunta juridica. Ej: 'Que dice la Ley 602 sobre gestion de riesgos?'")
-    limite: int = Field(15, description="Maximo de fuentes a citar en la respuesta.")
+    pregunta: str = Field(..., description="Pregunta del usuario sobre los documentos/normativas cargados.")
+    limite: int = Field(8, description="Maximo de fuentes/fragments a considerar (top N).")
     umbral: float = Field(0.30, description="Similitud minima (0-1) para incluir un fragmento.")
     tipo_id: Optional[int] = Field(None, description="Filtrar por tipo de norma (id de /tipos-documento).")
     documento_id: Optional[int] = Field(None, description="Filtrar por documento especifico (id de /documentos).")
@@ -107,10 +107,10 @@ def chat(req: ChatRequest):
                 documento_ids_filtro.append(doc_id)
     documento_ids_filtro = documento_ids_filtro or None
 
-    # La busqueda por termino (seccion/pantalla) solo se aplica cuando viene
-    # `grupo_id`; en el resto de busquedas `termino` se ignora.
+    # `termino` (seccion/pantalla) acota la busqueda a chunks de esa seccion
+    # dentro del alcance de documentos (grupo_id o documento_id/documento_ids).
     termino_efectivo = None
-    if req.grupo_id is not None and req.termino and req.termino.strip():
+    if req.termino and req.termino.strip() and (req.grupo_id is not None or req.documento_id is not None or documento_ids_filtro):
         termino_efectivo = req.termino.strip()
 
     def event_stream():
@@ -155,7 +155,13 @@ def chat(req: ChatRequest):
                 c for c in todos_chunks
                 if c.get("documento_id") in doc_ids
             ]
-            chunks_para_llm = seleccionar_chunks_contexto(chunks_filtrados, req.pregunta, guia=guia)
+            chunks_para_llm = seleccionar_chunks_contexto(
+                chunks_filtrados[: req.limite],
+                req.pregunta,
+                guia=guia,
+                max_tokens=req.max_tokens,
+                max_chunks=req.limite,
+            )
 
             citas = {str(i): {"documento_id": c.get("documento_id"), "titulo": c.get("titulo",""), "numeral": c.get("numeral","")}
                      for i, c in enumerate(chunks_para_llm, 1)}

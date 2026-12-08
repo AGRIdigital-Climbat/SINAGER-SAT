@@ -22,6 +22,7 @@ PESOS_INTENCION = {
     "autoridad": (0.3, 0.7),
     "requisito": (0.5, 0.5),
     "plazo": (0.6, 0.4),
+    "llenado_formulario": (0.5, 0.5),
     "general": (0.3, 0.7),
 }
 
@@ -217,6 +218,11 @@ def detectar_intencion(pregunta):
                             "que son", "cual es", "cuales son", "se entiende",
                             "definido", "concepto de", "significan"]):
         return "definicion"
+    if any(w in p for w in ["llenar", "completar", "rellenar", "anotar", "ingresar",
+                            "campo", "formulario", "seccion", "pantalla", "casilla",
+                            "total", "familias", "poblacion", "afectadas", "afectados",
+                            "cuantos pongo", "que pongo", "como registro"]):
+        return "llenado_formulario"
     if any(w in p for w in ["procedimiento", "como se", "como debe", "pasos",
                             "etapas", "proceso", "paso a paso", "como declarar",
                             "como solicitar", "como atender", "como registrar",
@@ -259,6 +265,7 @@ def buscar_hibrido_inteligente(pregunta, limite=15, umbral=0.35, tipo_id=None, d
     intencion = detectar_intencion(pregunta)
     peso_texto, peso_semantica = PESOS_INTENCION[intencion]
     keywords = _extraer_keywords(pregunta)
+    ids_scope = _normalizar_ids_documento(documento_id, documento_ids)
     try:
         embedding_pregunta = generar_embedding(pregunta)
     except Exception:
@@ -307,6 +314,57 @@ def buscar_hibrido_inteligente(pregunta, limite=15, umbral=0.35, tipo_id=None, d
             resultados = [r for r in resultados if r["similitud"] >= umbral]
 
         return resultados[:limite]
+
+    # Etapa por termino (seccion/pantalla): solo si llega `termino` junto a
+    # `documento_id`/`documento_ids` (p.ej. EDAN con grupo_id). Primero acota al
+    # contenido de esa seccion y dentro de el busca/ordena la pregunta. Dentro de
+    # la seccion no se exige el umbral global: la restriccion ya aporta la
+    # precision. Si la seccion no matchea, cae a la busqueda normal (no falla).
+    if termino:
+        term_kw = _extraer_keywords(termino)
+        if term_kw and ids_scope:
+            term_ids = [
+                c["id"] for c in buscar_chunks_por_termino(term_kw, ids_scope, limite=limite * 3, exigir_todos=True)
+            ]
+            if not term_ids and len(term_kw) > 1:
+                term_ids = [
+                    c["id"] for c in buscar_chunks_por_termino(term_kw, ids_scope, limite=limite * 3, exigir_todos=False)
+                ]
+            if term_ids:
+                restringido = _fusionar(chunk_ids=term_ids, umbral_busqueda=0.0, filtrar_umbral=False)
+                if restringido:
+                    return restringido, intencion
+
+    resultados = _fusionar()
+    # Chat acotado a documento(s): si el umbral deja 0, reintentar sin umbral
+    # para devolver el mejor contexto disponible del documento (el usuario ya
+    # eligio el alcance) en vez de responder "no encontre".
+    if not resultados and ids_scope:
+        resultados = _fusionar(umbral_busqueda=0.0, filtrar_umbral=False)
+    # Ultimo recurso con documento(s) acotados: si aun no hay nada (p.ej. sin
+    # embeddings/keywords), devolver los primeros chunks del documento para que
+    # el LLM tenga contexto.
+    if not resultados and ids_scope:
+        from ..db.queries import execute_query
+        rows = execute_query(
+            """
+            SELECT c.id, c.documento_id, c.contenido, c.numeral, c.orden,
+                   d.titulo, d.tipo_id, t.nombre as tipo_nombre, t.prioridad,
+                   0.0 as similitud
+            FROM chunks c
+            JOIN documentos d ON c.documento_id = d.id
+            JOIN tipos_documento t ON d.tipo_id = t.id
+            WHERE c.documento_id = ANY(%s)
+            ORDER BY c.orden
+            LIMIT %s
+            """,
+            (ids_scope, limite),
+        )
+        for r in rows:
+            r["similitud_semantica"] = 0.0
+            r["similitud_textual"] = 0.0
+        resultados = rows
+    return resultados, intencion
 
     # Etapa por termino (seccion/pantalla): solo si llega `termino` junto a
     # `documento_id`/`documento_ids` (p.ej. EDAN con grupo_id). Primero acota al

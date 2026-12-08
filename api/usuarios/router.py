@@ -260,18 +260,30 @@ def create_usuarios_router(open_catalogos: bool = False) -> APIRouter:
     #  USUARIOS PRINCIPAL (al final para no capturar /{id})
     # ──────────────────────────────────────────────
 
-    @router.get("/", tags=[TAG_USR], response_model=DataListResponse[UsuarioResponse])
+    @router.get("/", tags=[TAG_USR], response_model=DataListResponse[UsuarioResponse],
+                summary="Listar usuarios (los más recientes primero)")
     def listar_usuarios(
+        limit: int = Query(50, ge=1, le=500, description="Cantidad a devolver (los más recientes primero)"),
+        skip: int = Query(0, ge=0, description="Saltar registros (paginación, sólo con limit)"),
+        todos: bool = Query(False, description="true = devolver todos sin LIMIT/OFFSET"),
+        q: str | None = Query(None, description="Búsqueda por nombre, usuario, carnet, correo, cargo o comunidad"),
+        id_rol: int | None = Query(None, description="Filtrar por rol"),
+        activo: bool | None = Query(None, description="Filtrar por estado (true=activo, false=inactivo)"),
         id_departamento: int | None = Query(None, description="Filtrar por departamento"),
         id_provincia: int | None = Query(None, description="Filtrar por provincia"),
         id_municipio: int | None = Query(None, description="Filtrar por municipio"),
-        id_rol: int | None = Query(None, description="Filtrar por rol"),
-        skip: int = 0,
-        limit: int = 50,
-        todos: bool = Query(False, description="true = devolver todos sin LIMIT/OFFSET"),
+        fecha_desde: str | None = Query(None, description="Creado desde (ISO: YYYY-MM-DD)"),
+        fecha_hasta: str | None = Query(None, description="Creado hasta (ISO: YYYY-MM-DD)"),
         db: Session = Depends(get_db),
         _user=Depends(_catalogo_dep()),
     ):
+        """Lista de usuarios con cantidad, paginación y filtros.
+
+        - `limit`: cantidad; entrega los más recientes primero (`creado_en DESC`).
+        - `todos=true`: ignora `limit`/`skip` y devuelve el conjunto completo.
+        - `skip`: offset, sólo tiene sentido junto a `limit`.
+        - Filtro geográfico: sólo uno a la vez (departamento, provincia o municipio).
+        """
         geografia = [f for f in (id_departamento, id_provincia, id_municipio) if f is not None]
         if len(geografia) > 1:
             raise HTTPException(
@@ -280,6 +292,7 @@ def create_usuarios_router(open_catalogos: bool = False) -> APIRouter:
             )
         items, total = service.get_usuarios(
             db, id_departamento, id_provincia, id_municipio, id_rol, skip, limit, todos,
+            q=q, activo=activo, fecha_desde=fecha_desde, fecha_hasta=fecha_hasta,
         )
         return SuccessResponse(message="Usuarios listados correctamente", data=items, total=total)
 

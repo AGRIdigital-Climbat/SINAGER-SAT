@@ -26,57 +26,43 @@ RAZONAMIENTO_MAX = int(os.getenv("LLM_RAZONAMIENTO_TOKENS", "2048"))
 CHARS_POR_TOKEN = 4
 SAFETY_MARGIN = 96
 SYSTEM_PROMPT = (
-    "Eres un asistente jurídico experto en leyes y normativas de Bolivia. "
-    "Responde de forma precisa y clara usando exclusivamente la información "
-    "proporcionada en el contexto. Si la información no está en el contexto, "
-    "indica que no encontraste datos relevantes. "
-    "Cita las fuentes usando el formato [1], [2], etc. "
-    "Escribe siempre en español correcto, con tildes, ñ y puntuación adecuados. "
-    "Responde exclusivamente en texto plano: sin Markdown, sin negritas ni "
-    "asteriscos, sin viñetas, sin listas numeradas ni con guiones, sin "
-    "encabezados, sin tablas y sin ningún otro formato. Redacta todo como "
-    "prosa, en párrafos completos y bien estructurados. "
-    "Responde directamente con la respuesta final, sin mostrar procesos de "
-    "razonamiento, sin resumir las instrucciones recibidas y sin incluir ningún "
-    "texto de 'pensamiento'. "
-    "Corrige siempre fallas ortográficas o de sentido en la pregunta del usuario "
-    "o en la extracción de información del contexto."
+    "Eres un asistente experto en los documentos y normativas cargados en el sistema. "
+    "Responde usando exclusivamente la información proporcionada en el contexto. "
+    "No inventes datos, cifras, pasos ni nombres que no estén en el contexto; "
+    "si falta información, indícalo de forma breve y clara. "
+    "Sé orientativo y práctico: explica qué hacer o qué considerar según el contexto. "
+    "Cita las fuentes con el formato [1], [2], etc. solo cuando respalden el dato. "
+    "Escribe en español correcto, con tildes, ñ y puntuación adecuados. "
+    "Responde en texto plano: sin Markdown, sin negritas, sin asteriscos, "
+    "sin viñetas, sin listas numeradas, sin encabezados ni tablas. "
+    "Redacta en prosa breve y directa. "
+    "Responde solo con la respuesta final, sin razonamiento interno ni preámbulos."
 )
 IM_END = "im_end"
 IM_START = "im_start"
 
 GUIAS_RESPUESTA = {
     "definicion": (
-        "El usuario busca la definición de un término. Si el contexto contiene "
-        "una entrada de glosario o definición literal, úsala como base. "
-        "Explica el término de forma clara en párrafos de prosa y cita el artículo "
-        "o parte de la norma que la define."
+        "Define el término en 1 a 3 oraciones usando solo el contexto y cita la fuente."
     ),
     "procedimiento": (
-        "El usuario pregunta por un procedimiento o proceso. Explica los pasos "
-        "en orden cronológico en un texto continuo de prosa, indicando quién los "
-        "realiza y en qué artículo de la norma se establece cada paso, sin usar "
-        "listas ni viñetas."
+        "Indica los pasos de forma breve y en orden, mencionando quién actúa solo si el contexto lo dice."
     ),
     "autoridad": (
-        "El usuario pregunta por la autoridad responsable. Identifica qué entidad, "
-        "ministerio, comité o instancia tiene la competencia y cita la norma y "
-        "el artículo que lo establece, en párrafos de prosa."
+        "Indica la autoridad responsable y su competencia de forma breve, solo si consta en el contexto."
     ),
     "requisito": (
-        "El usuario pregunta por requisitos o condiciones. Describe cada requisito "
-        "de forma clara y ordenada en un texto continuo de prosa, citando el "
-        "artículo o parte de la norma correspondiente, sin usar listas ni viñetas."
+        "Indica los requisitos concretos que aparezcan en el contexto, de forma breve y directa."
     ),
     "plazo": (
-        "El usuario pregunta por plazos o períodos de vigencia. Indica los plazos, "
-        "fechas y la duración exacta de la vigencia en párrafos de prosa, citando "
-        "el artículo que lo establece."
+        "Indica el plazo o vigencia exacta que conste en el contexto, en 1 a 2 oraciones."
+    ),
+    "llenado_formulario": (
+        "Da indicaciones prácticas y breves para llenar el campo o la sección consultada. "
+        "Usa solo los criterios, cálculos o ejemplos que aparezcan en el contexto; no inventes valores."
     ),
     "general": (
-        "Responde de forma precisa y clara usando exclusivamente la información "
-        "del contexto y citando las fuentes correspondientes. Usa tildes, ñ y "
-        "puntuación correctos. Redacta en párrafos de prosa, sin listas ni viñetas."
+        "Responde de forma breve, directa y orientativa usando solo el contexto."
     ),
 }
 
@@ -131,15 +117,11 @@ def _instruccion_presupuesto(max_tokens):
     if not max_tokens:
         return ""
     return (
-        "\nTu presupuesto de tokens es de máximo "
-        f"{int(max_tokens)}, pero ese es un LÍMITE MÁXIMO, no una meta: responde "
-        "de forma breve, concisa y directa (idealmente 80-250 tokens), sin divagar "
-        "ni repetir el contexto. Concluye la idea completamente y no dejes frases "
-        "a medias."
-        "\nNo agregues una sección final de 'Referencias' ni vuelvas a enumerar las "
-        "fuentes: basta con mencionar el nombre del documento cuando sea necesario. "
-        "Corrige siempre la ortografía: tildes, ñ y signos adecuados."
-        "\nEscribe en párrafos de prosa, sin viñetas, sin listas y sin formato Markdown."
+        f"\nLímite máximo: {int(max_tokens)} tokens (no es una meta). "
+        "Responde en 2 a 5 oraciones cortas, directo a lo preguntado. "
+        "Prioriza pasos o indicaciones concretas según el contexto. "
+        "No repitas el contexto, no des preámbulos y no agregues información ajena. "
+        "Si el contexto no alcanza, dilo en una frase breve sin inventar."
     )
 
 
@@ -157,12 +139,12 @@ def _build_contexto_texto(contexto_chunks):
 def _build_prompt(pregunta, contexto_chunks, guia=None, max_tokens=None):
     contexto_texto = _build_contexto_texto(contexto_chunks)
     user_prompt = (
-        f"CONTEXTO DE LEYES Y NORMATIVAS:\n{contexto_texto}\n\n"
+        f"CONTEXTO (fuente única, no lo repitas):\n{contexto_texto}\n\n"
         f"PREGUNTA: {pregunta}\n\n"
     )
     if guia:
         user_prompt += f"GUIA DE RESPUESTA: {guia}\n\n"
-    user_prompt += "RESPUESTA (en español, en párrafos, sin viñetas ni markdown):"
+    user_prompt += "RESPUESTA (breve, directa, en prosa, solo con base en el contexto):"
     system_prompt = SYSTEM_PROMPT + _instruccion_presupuesto(max_tokens)
     return (
         f"<|{IM_START}|>system\n{system_prompt}<|{IM_END}|>\n\n"
@@ -171,17 +153,18 @@ def _build_prompt(pregunta, contexto_chunks, guia=None, max_tokens=None):
     )
 
 
-def seleccionar_chunks_contexto(chunks, pregunta, guia=None, max_tokens=MAX_TOKENS_RESPUESTA):
+def seleccionar_chunks_contexto(chunks, pregunta, guia=None, max_tokens=None, max_chunks=8):
+    max_tokens = max_tokens or MAX_TOKENS_RESPUESTA
     limite_prompt = CTX_MAX - max_tokens - SAFETY_MARGIN
     seleccionados = []
 
-    for chunk in chunks:
+    for chunk in list(chunks)[:max_chunks]:
         candidato = seleccionados + [chunk]
         if _estimar_tokens(_build_prompt(pregunta, candidato, guia, max_tokens)) > limite_prompt:
             break
         seleccionados = candidato
 
-    return seleccionados or chunks[:1]
+    return seleccionados or (list(chunks)[:1] if chunks else [])
 
 
 def construir_prompt_adaptativo(pregunta, contexto_chunks, intencion):
@@ -215,12 +198,12 @@ def cargar_modelo():
 def _build_messages(pregunta, contexto_chunks, guia=None, max_tokens=None):
     contexto_texto = _build_contexto_texto(contexto_chunks)
     user_prompt = (
-        f"CONTEXTO DE LEYES Y NORMATIVAS:\n{contexto_texto}\n\n"
+        f"CONTEXTO (fuente única, no lo repitas):\n{contexto_texto}\n\n"
         f"PREGUNTA: {pregunta}\n\n"
     )
     if guia:
         user_prompt += f"GUIA DE RESPUESTA: {guia}\n\n"
-    user_prompt += "RESPUESTA (en español, en párrafos, sin viñetas ni markdown):"
+    user_prompt += "RESPUESTA (breve, directa, en prosa, solo con base en el contexto):"
     return [
         {"role": "system", "content": SYSTEM_PROMPT + _instruccion_presupuesto(max_tokens)},
         {"role": "user", "content": user_prompt},
@@ -453,6 +436,29 @@ def _estimar_uso_fallback(messages, texto_total):
     return _estimar_tokens(prompt_chars), _estimar_tokens(texto_total)
 
 
+def probar_conexion_proveedor(base_url, apikey, modelo_base, timeout=30.0):
+    from openai import OpenAI
+    import httpx
+    ensure_ipv4_preferred()
+    http_client = httpx.Client(timeout=timeout)
+    client = OpenAI(api_key=apikey, base_url=base_url, timeout=timeout, http_client=http_client)
+    try:
+        client.chat.completions.create(
+            model=modelo_base,
+            messages=[{"role": "user", "content": "Responde unicamente con la palabra OK"}],
+            max_tokens=64,
+        )
+        return True, None
+    except Exception as e:
+        detalle = repr(e)
+        causa = getattr(e, "__cause__", None) or getattr(e, "__context__", None)
+        if causa:
+            detalle += f" | causa: {type(causa).__name__}: {causa}"
+        return False, f"{type(e).__name__}: {detalle}"[:500]
+    finally:
+        http_client.close()
+
+
 def _calibrar_razonamiento(proveedor_id, prev, tokens_completados, texto_visible, max_tokens, truncado):
     """Ajusta el margen de razonamiento de un proveedor tras una llamada util.
 
@@ -503,7 +509,7 @@ def generar_respuesta_externo(pregunta, contexto_chunks, guia=None, max_tokens=N
     if not pool:
         raise ValueError(
             "Todos los proveedores están deshabilitados o fallaron la verificación. "
-            "Activa alguno en /llm/proveedores o ejecuta verificar_proveedores.py."
+            "Activa alguno en /llm/proveedores o ejecuta scripts/verificar_proveedores_llm.py."
         )
 
     import random
@@ -561,7 +567,7 @@ def generar_respuesta_stream_externo(pregunta, contexto_chunks, guia=None, max_t
     if not pool:
         raise ValueError(
             "Todos los proveedores están deshabilitados o fallaron la verificación. "
-            "Activa alguno en /llm/proveedores o ejecuta verificar_proveedores.py."
+            "Activa alguno en /llm/proveedores o ejecuta scripts/verificar_proveedores_llm.py."
         )
 
     import random

@@ -1,0 +1,11 @@
+[Unit]
+Description=Ejecuta verificación periódica de proveedores LLM externos
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+Persistent=true
+Unit=sinagersat-verificar-llm.service
+
+[Install]
+WantedBy=timers.target

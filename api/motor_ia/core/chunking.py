@@ -48,8 +48,15 @@ def detectar_secciones(texto):
     )
     matches = patron.findall(texto)
 
+    # Heuristica: si detecta muy pocos articulos pero el texto es largo, es
+    # probable que el PDF no sea una norma (ej. manual). Usar chunking por
+    # parrafos para no perder contenido.
     if not matches:
         return _chunking_parrafos(texto)
+    if len(matches) <= 3 and len(texto) > 4000:
+        por_parrafos = _chunking_parrafos(texto)
+        if len(por_parrafos) >= len(matches) * 2:
+            return por_parrafos
 
     chunks = []
     orden = 0
@@ -61,6 +68,13 @@ def detectar_secciones(texto):
         sub_chunks = _dividir_texto_largo(contenido_limpio, numeral, orden)
         chunks.extend(sub_chunks)
         orden += len(sub_chunks)
+
+    # Si el chunking por articulos cubre muy poco del texto, preferir parrafos.
+    total = sum(len(c.get("contenido", "")) for c in chunks)
+    if len(texto) > 4000 and total < len(texto) * 0.55:
+        por_parrafos = _chunking_parrafos(texto)
+        if len(por_parrafos) > len(chunks):
+            return por_parrafos
 
     return chunks
 

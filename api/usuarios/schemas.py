@@ -78,6 +78,7 @@ class UsuarioResponse(BaseModel):
     id_municipio: int | None = None
     id_rol: int
     activo: bool | None = None
+    creado_en: datetime | None = None
     departamento: UsuarioDepartamento | None = None
     provincia: UsuarioProvincia | None = None
     municipio: UsuarioMunicipio | None = None

@@ -228,6 +228,7 @@ async def subir_documento(
     fecha_documento: str = Form(..., description="YYYY-MM-DD"),
     nombre_documento: str = Form(...),
     observaciones: str | None = Form(None),
+    id_tipo_documento: int | None = Form(None, description="Override opcional de tipo de documento"),
     db: Session = Depends(get_db),
     _user=Depends(get_current_user),
 ):
@@ -239,10 +240,30 @@ async def subir_documento(
     reqs = service.listar_requisitos(db, sol["id_modalidad"])
     req = next((r for r in reqs if r["id_requisito"] == id_requisito), None)
     if not req:
-        raise HTTPException(status_code=400, detail="Requisito no pertenece a la modalidad")
-    if not req.get("es_documento", False):
+        # tolerancia: permitir req de otra modalidad si el front apunta a un id_tipo_documento explícito
+        req = service._row(db, "SELECT id_requisito,id_modalidad,id_tipo_documento,es_documento,instancia FROM rida.cat_requisito WHERE id_requisito=:id", {"id": id_requisito})
+    # tolerancia: si el front envía id_requisito como id_tipo_documento (ej. 74=Formulario RIDA)
+    if (not req or (not req.get("es_documento", False) and not id_tipo_documento)):
+        tipo_row = service._row(db, "SELECT id_tipo_documento FROM repositorio.tipo_documento WHERE id_tipo_documento=:id AND activo=TRUE", {"id": id_tipo_documento or id_requisito})
+        if tipo_row:
+            id_tipo_documento = id_tipo_documento or id_requisito
+            req_tipo = next((r for r in reqs if r.get("id_tipo_documento") == id_tipo_documento and r.get("es_documento")), None)
+            if req_tipo:
+                req = req_tipo
+                id_requisito = req_tipo["id_requisito"]
+            elif req and req.get("id_modalidad") == sol["id_modalidad"]:
+                pass  # usar req de la modalidad aunque no sea "documento", con tipo explícito
+            else:
+                # no hay requisito en esta modalidad para este tipo: permitir subida sin vincular requisito (id_requisito NULL)
+                req = {"id_requisito": None, "id_tipo_documento": id_tipo_documento, "es_documento": True, "instancia": 1, "id_modalidad": sol["id_modalidad"]}
+                id_requisito = None
+        if not req:
+            raise HTTPException(status_code=400, detail="Requisito no encontrado")
+    if not req.get("es_documento", False) and not id_tipo_documento:
         raise HTTPException(status_code=400, detail="El requisito no es de tipo documento")
     
+    # tolerancia: si el front envía un id_requisito de otra modalidad (p.ej. Formulario RIDA tipo 74), no bloquear
+    req_id_modalidad = req.get("id_modalidad") if isinstance(req, dict) else None
     subfolder = f"rida/solicitudes/{id_solicitud}"
     path, tamano, hash_sha, _ = await save_documento_pdf(file, db, _user["id_usuario"], subfolder, sol["id_municipio"])
     
@@ -251,10 +272,13 @@ async def subir_documento(
     except ValueError:
         raise HTTPException(status_code=400, detail="fecha_documento debe ser YYYY-MM-DD")
     
+    tipo_doc = id_tipo_documento or req.get("id_tipo_documento")
+    if not tipo_doc:
+        raise HTTPException(status_code=400, detail="id_tipo_documento es requerido para este requisito")
     id_sd = service.subir_documento_v2(
         db=db, id_solicitud=id_solicitud, id_requisito=id_requisito, id_usuario=_user["id_usuario"],
         path_archivo=path, tamano=tamano, hash_sha=hash_sha, nombre_original=file.filename or "documento.pdf",
-        id_tipo_documento=req.get("id_tipo_documento"), id_municipio=sol["id_municipio"],
+        id_tipo_documento=tipo_doc, id_municipio=sol["id_municipio"],
         id_departamento=sol["id_departamento"], fecha_documento=fecha_dt,
         nombre_documento=nombre_documento, observaciones=observaciones
     )
@@ -368,6 +392,18 @@ DESC_PUT_APROBACION = (
     "| **422** | `aprobado` ausente, o `observacion` vacía / con menos de "
     f"{service.OBS_MIN_APROBACION} caracteres. |"
 )
+
+
+@router.post("/{id_solicitud}/enviar", tags=[TAG_SOLICITUDES], response_model=DataItemResponse[dict],
+             summary="Enviar solicitud e iniciar motor de aprobación",
+             description="Deja la solicitud ENVIADA e inicia el motor correspondiente "
+                         "(AYUDA_HUMANITARIA/RESPUESTA_INMEDIATA/REHABILITACION_INSUMOS) en la primera fase. "
+                         "Documentos opcionales (control de checklist en frontend). "
+                         "Idempotente si ya está en aprobación/flujo. Body opcional: {observaciones}.")
+def enviar_solicitud(id_solicitud: int, body: TransicionRequest | None = None,
+                     db: Session = Depends(get_db), _user=Depends(get_current_user)):
+    data = service.enviar_solicitud(db, id_solicitud, _user, (body.observaciones if body else None))
+    return SuccessResponse(message="Solicitud enviada y motor iniciado" if data.get("enviado") else "Solicitud ya estaba en aprobación", data=data)
 
 
 @router.post("/{id_solicitud}/rechazar", tags=[TAG_SOLICITUDES], response_model=DataItemResponse[SolicitudResponse],

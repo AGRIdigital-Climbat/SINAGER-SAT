@@ -719,7 +719,7 @@ def _instancia_permitida_para_etapa(etapa: str) -> list:
     return [1, 2, 3]
 
 
-def subir_documento_v2(db: Session, id_solicitud: int, id_requisito: int, id_usuario: int,
+def subir_documento_v2(db: Session, id_solicitud: int, id_requisito: int | None, id_usuario: int,
                        path_archivo: str, tamano: int, hash_sha: str, nombre_original: str,
                        id_tipo_documento: int | None, id_municipio: int | None, id_departamento: int | None,
                        fecha_documento: date, nombre_documento: str, observaciones: str | None = None) -> int:
@@ -728,20 +728,29 @@ def subir_documento_v2(db: Session, id_solicitud: int, id_requisito: int, id_usu
         raise HTTPException(status_code=404, detail="Solicitud no encontrada")
     
     instancias_permitidas = _instancia_permitida_para_etapa(solicitud["etapa"])
-    requisito = _row(db, "SELECT id_tipo_documento, es_documento, instancia FROM rida.cat_requisito WHERE id_requisito = :id AND id_modalidad = :id_modalidad",
-                     {"id": id_requisito, "id_modalidad": solicitud["id_modalidad"]})
-    if not requisito:
-        raise HTTPException(status_code=400, detail="El requisito no pertenece a la modalidad de esta solicitud")
-    if not requisito.get("es_documento", False):
-        raise HTTPException(status_code=400, detail="El requisito no es de tipo documento")
-    if requisito["instancia"] not in instancias_permitidas:
-        raise HTTPException(status_code=400, detail=f"El requisito es de instancia {requisito['instancia']} y no se puede subir en etapa {solicitud['etapa']}")
+    requisito = None
+    if id_requisito is not None:
+        requisito = _row(db, "SELECT id_tipo_documento, es_documento, instancia, id_modalidad FROM rida.cat_requisito WHERE id_requisito = :id",
+                         {"id": id_requisito})
+        if not requisito:
+            raise HTTPException(status_code=400, detail="Requisito no encontrado")
+        # tolerancia: permitir requisito de otra modalidad (el front puede apuntar un id_requisito/tipo fijo como Formulario RIDA)
+        if requisito.get("id_modalidad") != solicitud["id_modalidad"]:
+            instancias_permitidas = (1, 2, 3)
+        if not requisito.get("es_documento", False) and not id_tipo_documento:
+            raise HTTPException(status_code=400, detail="El requisito no es de tipo documento")
+        if requisito.get("id_modalidad") == solicitud["id_modalidad"] and requisito["instancia"] not in instancias_permitidas:
+            raise HTTPException(status_code=400, detail=f"El requisito es de instancia {requisito['instancia']} y no se puede subir en etapa {solicitud['etapa']}")
+    else:
+        if not id_tipo_documento:
+            raise HTTPException(status_code=400, detail="id_tipo_documento es requerido")
     
     evento = _row(db, "SELECT id_edan FROM rida.evento_rida WHERE id_evento_rida = :id", {"id": solicitud["id_evento_rida"]})
     id_edan = evento["id_edan"] if evento else None
     
-    db.execute(text("UPDATE rida.solicitud_documento SET valido = FALSE WHERE id_solicitud = :id_solicitud AND id_requisito = :id_requisito"),
-               {"id_solicitud": id_solicitud, "id_requisito": id_requisito})
+    if id_requisito is not None:
+        db.execute(text("UPDATE rida.solicitud_documento SET valido = FALSE WHERE id_solicitud = :id_solicitud AND id_requisito = :id_requisito"),
+                   {"id_solicitud": id_solicitud, "id_requisito": id_requisito})
     
     doc_query = """
         INSERT INTO repositorio.documentos (origen, id_edan, id_tipo_documento, nombre_original, path_archivo, tamano_bytes, hash_sha256,
@@ -775,6 +784,7 @@ def subir_documento_v2(db: Session, id_solicitud: int, id_requisito: int, id_usu
                      estado_resultante=solicitud["etapa"], id_usuario=id_usuario,
                      tipo_evento="DOCUMENTO_SUBIDO", paso_nombre="Documento",
                      metadata={"id_documento": id_documento, "id_requisito": id_requisito,
+                               "id_tipo_documento": id_tipo_documento,
                                "nombre_documento": nombre_documento})
     db.commit()
     return id_sd
@@ -848,6 +858,60 @@ def asegurar_aprobaciones(db: Session, id_solicitud: int, id_modalidad: int) -> 
     """), {"id_solicitud": id_solicitud, "cadena": cadena})
     db.commit()
     return cadena
+
+
+def _checklist_instancia1_completo(db: Session, id_solicitud: int, id_modalidad: int) -> bool:
+    fila = _row(db, """
+        SELECT COUNT(*) AS total,
+               COUNT(sd.id_solicitud_documento) AS completados
+        FROM rida.cat_requisito r
+        LEFT JOIN rida.solicitud_documento sd
+          ON sd.id_requisito = r.id_requisito
+         AND sd.id_solicitud = :id_solicitud AND sd.valido = TRUE
+        WHERE r.id_modalidad = :id_modalidad AND r.instancia = 1 AND r.es_documento = TRUE
+    """, {"id_solicitud": id_solicitud, "id_modalidad": id_modalidad})
+    return bool(fila and fila["total"] > 0 and fila["completados"] >= fila["total"])
+
+
+def enviar_solicitud(db: Session, id_solicitud: int, user: dict, observaciones: str | None = None) -> dict:
+    """Envía la solicitud a aprobación e inicia el motor (idempotente)."""
+    from ...motor_aprobacion import service as motor_service
+    sol = obtener_solicitud(db, id_solicitud)
+    if not sol:
+        raise HTTPException(status_code=404, detail="Solicitud no encontrada")
+    validar_scope_solicitud(db, user, id_solicitud)
+
+    motor = motor_service.motor_code_por_modalidad(sol["id_modalidad"])
+    if not motor:
+        raise HTTPException(status_code=409, detail=f"La modalidad {sol['id_modalidad']} no tiene motor de aprobación configurado")
+
+    if sol["etapa"] in ("EN_APROBACION", "APROBADA", "AUTORIZADA", "DESPACHADA", "ENTREGADA", "CERRADA"):
+        return {"solicitud": sol, "aprobacion": motor_service.obtener_aprobacion(db, id_solicitud, motor, user), "enviado": False}
+
+    if sol["etapa"] == "RECHAZADA":
+        raise HTTPException(status_code=409, detail="La solicitud está RECHAZADA; no se puede enviar")
+
+    if sol["etapa"] not in ("ENVIADA", "BORRADOR"):
+        raise HTTPException(status_code=409, detail=f"No se puede enviar a aprobación desde {sol['etapa']}")
+
+    # Documentos opcionales al inicio: el control de checklist lo realiza el frontend.
+    # normaliza a ENVIADA (compatibilidad con flujos legacy en BORRADOR)
+    if sol["etapa"] != "ENVIADA":
+        db.execute(text("""
+            UPDATE rida.solicitud
+            SET etapa = 'ENVIADA', fecha_inicio = COALESCE(fecha_inicio, (NOW() AT TIME ZONE 'America/La_Paz'))
+            WHERE id_solicitud = :id
+        """), {"id": id_solicitud})
+        db.commit()
+        sol = obtener_solicitud(db, id_solicitud)
+
+    registrar_evento(db, id_solicitud, motor=motor, accion="ENVIAR_SOLICITUD",
+                     estado_resultante="ENVIADA", observaciones=observaciones,
+                     id_usuario=user["id_usuario"], tipo_evento="SOLICITUD_ENVIADA",
+                     metadata={"motor": motor, "origen": "enviar"})
+    db.commit()
+    aprobacion = motor_service.iniciar_motor(db, id_solicitud, motor, user)
+    return {"solicitud": obtener_solicitud(db, id_solicitud), "aprobacion": aprobacion, "enviado": True}
 
 
 def _get_aprobaciones(db: Session, id_solicitud: int) -> dict:
