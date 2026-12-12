@@ -42,7 +42,7 @@ _FIRMA_VALIDADA_SQL = (
 )
 
 _SELECT_DOCS = f"""
-    SELECT d.*, {_ORIGEN_SQL}, {_CANTIDAD_FIRMAS_SQL}, {_FIRMA_VALIDADA_SQL},
+    SELECT d.*, d.fecha_documento AS fecha_publicacion, {_ORIGEN_SQL}, {_CANTIDAD_FIRMAS_SQL}, {_FIRMA_VALIDADA_SQL},
            t.codigo AS tipo_codigo, t.nombre AS tipo_nombre
     FROM repositorio.documentos d
     JOIN repositorio.tipo_documento t ON t.id_tipo_documento = d.id_tipo_documento
@@ -285,6 +285,8 @@ def _aplicar_filtros_documentos(
     id_usuario_subio: int | None = None,
     fecha_desde: str | None = None,
     fecha_hasta: str | None = None,
+    fecha_publicacion_desde: str | None = None,
+    fecha_publicacion_hasta: str | None = None,
     nombre_documento_like: str | None = None,
     tiene_firma_digital: bool | None = None,
     include_inactive: bool = False,
@@ -347,6 +349,12 @@ def _aplicar_filtros_documentos(
     if fecha_hasta:
         conds.append("d.fecha_documento <= :fecha_hasta")
         params["fecha_hasta"] = fecha_hasta
+    if fecha_publicacion_desde:
+        conds.append("d.fecha_documento >= :fecha_publicacion_desde")
+        params["fecha_publicacion_desde"] = fecha_publicacion_desde
+    if fecha_publicacion_hasta:
+        conds.append("d.fecha_documento <= :fecha_publicacion_hasta")
+        params["fecha_publicacion_hasta"] = fecha_publicacion_hasta
     if nombre_documento_like:
         conds.append("(d.nombre_documento ILIKE :nombre_documento_like OR d.nombre_original ILIKE :nombre_documento_like)")
         params["nombre_documento_like"] = f"%{nombre_documento_like}%"
@@ -499,6 +507,8 @@ def list_documentos_filtrados(
     id_usuario_subio: int | None = None,
     fecha_desde: str | None = None,
     fecha_hasta: str | None = None,
+    fecha_publicacion_desde: str | None = None,
+    fecha_publicacion_hasta: str | None = None,
     nombre_documento_like: str | None = None,
     tiene_firma_digital: bool | None = None,
     include_inactive: bool = False,
@@ -527,9 +537,10 @@ def list_documentos_filtrados(
         id_usuario_subio=id_usuario_subio,
         fecha_desde=fecha_desde,
         fecha_hasta=fecha_hasta,
+        fecha_publicacion_desde=fecha_publicacion_desde,
+        fecha_publicacion_hasta=fecha_publicacion_hasta,
         nombre_documento_like=nombre_documento_like,
-        tiene_firma_digital=tiene_firma_digital,
-        include_inactive=include_inactive,
+        tiene_firma_digital=tiene_firma_digital, include_inactive=include_inactive,
     )
 
     total = _row(db, f"SELECT COUNT(*) AS total {_FROM_DOCS} WHERE {where}", params)["total"]
@@ -590,6 +601,8 @@ def list_documentos_grupos(
     id_usuario_subio: int | None = None,
     fecha_desde: str | None = None,
     fecha_hasta: str | None = None,
+    fecha_publicacion_desde: str | None = None,
+    fecha_publicacion_hasta: str | None = None,
     nombre_documento_like: str | None = None,
     tiene_firma_digital: bool | None = None,
     include_inactive: bool = False,
@@ -632,6 +645,8 @@ def list_documentos_grupos(
         id_usuario_subio=id_usuario_subio,
         fecha_desde=fecha_desde,
         fecha_hasta=fecha_hasta,
+        fecha_publicacion_desde=fecha_publicacion_desde,
+        fecha_publicacion_hasta=fecha_publicacion_hasta,
         nombre_documento_like=nombre_documento_like,
         tiene_firma_digital=tiene_firma_digital,
         include_inactive=include_inactive,
@@ -675,6 +690,7 @@ def list_documentos_grupos(
             min(d.id_municipio) AS id_municipio,
             count(*)::int AS total_documentos,
             max(d.fecha_documento) AS fecha_documento_max,
+            max(d.fecha_documento) AS fecha_publicacion_max,
             max(d.fecha_subida) AS fecha_subida_max
         FROM repositorio.documentos d
         JOIN repositorio.tipo_documento t ON t.id_tipo_documento = d.id_tipo_documento
@@ -777,6 +793,8 @@ def repositorio_todo(
     id_usuario_subio: int | None = None,
     fecha_desde: str | None = None,
     fecha_hasta: str | None = None,
+    fecha_publicacion_desde: str | None = None,
+    fecha_publicacion_hasta: str | None = None,
     nombre_documento_like: str | None = None,
     tiene_firma_digital: bool | None = None,
     include_inactive: bool = False,
@@ -799,7 +817,10 @@ def repositorio_todo(
         id_departamento=id_departamento, id_provincia=id_provincia,
         id_municipio=id_municipio, id_tipo_documento=id_tipo_documento,
         id_usuario_subio=id_usuario_subio, fecha_desde=fecha_desde,
-        fecha_hasta=fecha_hasta, nombre_documento_like=nombre_documento_like,
+        fecha_hasta=fecha_hasta,
+        fecha_publicacion_desde=fecha_publicacion_desde,
+        fecha_publicacion_hasta=fecha_publicacion_hasta,
+        nombre_documento_like=nombre_documento_like,
         tiene_firma_digital=tiene_firma_digital, include_inactive=include_inactive,
         todos=True,
     )
@@ -817,6 +838,8 @@ def repositorio_todo(
         id_usuario_subio=id_usuario_subio,
         fecha_desde=fecha_desde,
         fecha_hasta=fecha_hasta,
+        fecha_publicacion_desde=fecha_publicacion_desde,
+        fecha_publicacion_hasta=fecha_publicacion_hasta,
         nombre_documento_like=nombre_documento_like,
         tiene_firma_digital=tiene_firma_digital,
         include_inactive=include_inactive,
@@ -828,7 +851,7 @@ def repositorio_todo(
                {_TIPO_EXPR} AS tipo,
                {_CODIGO_REAL_FILA} AS clave,
                d.id_tipo_documento, t.codigo AS tipo_codigo, t.nombre AS tipo_nombre,
-               d.nombre_documento, d.fecha_documento, d.fecha_subida,
+               d.nombre_documento, d.fecha_documento AS fecha_publicacion, d.fecha_subida,
                d.id_usuario_subio, d.tamano_bytes, d.hash_sha256,
                d.tiene_firma_digital, d.activo,
                d.id_departamento, d.id_provincia, d.id_municipio,

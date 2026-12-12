@@ -153,8 +153,8 @@ class DanoAgricultura(BaseModel):
     fecha_modificacion: str | None = Field(None, description="ISO timestamp UTC de la última edición local de la fila (LWW). Formato ISO 8601, ej: '2026-09-02T09:15:00Z'")
     tipo_cultivo: str = ''
     id_cultivo: int | None = Field(None, description="FK a shared.cultivo (opcional)")
-    hectareas_afectadas: int = Field(0, ge=0)
-    hectareas_perdidas: int = Field(0, ge=0)
+    hectareas_afectadas: float = Field(0.0, ge=0)
+    hectareas_perdidas: float = Field(0.0, ge=0)
     necesidades_inmediatas: str = ''
     observaciones: str = ''
     fotografia: str | None = None
@@ -397,6 +397,11 @@ class LocalidadCreate(BaseModel):
     fecha_modificacion: str | None = Field(None, description="ISO timestamp")
     pendiente_actualizacion: bool = False
     pendiente_eliminacion: bool = False
+    # --- Edición de fuerza mayor (solo salida; se rellena por el servidor) ---
+    edicion_fuerza_mayor: bool = Field(False, description="¿Fue editada por fuerza mayor (rol 1 sobre localidad ajena)?")
+    id_usuario_editor_fuerza_mayor: int | None = Field(None, description="Usuario que hizo la edición de fuerza mayor")
+    fecha_edicion_fuerza_mayor: str | None = Field(None, description="Fecha/hora de la edición de fuerza mayor")
+    campos_editados_fuerza_mayor: list[str] | None = Field(None, description="Campos cambiados en la edición de fuerza mayor")
     localidad: str = Field('', description="Nombre de la comunidad/barrio/ciudad")
     imp_poblacion: bool = Field(False, description="¿Hubo impacto en población? (legacy agrupado)")
     imp_salud: bool = Field(False, description="legacy agrupado")

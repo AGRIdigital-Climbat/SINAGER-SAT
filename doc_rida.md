@@ -401,7 +401,7 @@ Endpoints `/api/v2/ond/rida/*`:
 - `maquinaria`
 - `apoyos?agrupar_por=familia|persona|comunidad|municipio|departamento`
 
-Formato OND: filtros comunes, `incluir_historico`, paginación, `SuccessResponse`. Solo lectura. KPI/cobertura/trazabilidad/solicitudes filtran por fecha del evento; apoyos por fecha de entrega; `operacion` resume PECOSAs, maquinaria, actas y evidencia por municipio/motor.
+Formato OND: filtros comunes, `incluir_historico`, paginación, `SuccessResponse`. Solo lectura. Por defecto solo EDAN aprobados (`id_estado IN (3,5)`); `incluir_historico=true` muestra pendientes/observados/sin EDAN. KPI/cobertura/trazabilidad/solicitudes filtran por fecha del evento; apoyos por fecha de entrega; `operacion` resume PECOSAs, maquinaria, actas y evidencia por municipio/motor.
 
 ## Donantes y apoyo externo (v2.73)
 

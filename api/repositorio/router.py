@@ -125,6 +125,30 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         "- El tipo de documento debe existir y estar `activo=TRUE`\n"
     )
 
+    def _resolver_fecha_publicacion(
+        fecha_publicacion: str | None,
+        fecha_documento: str | None,
+    ) -> str:
+        """Resuelve la fecha de publicación (se guarda en fecha_documento).
+
+        `fecha_publicacion` es el campo actual; `fecha_documento` se mantiene
+        solo por compatibilidad con clientes antiguos.
+        """
+        fecha = fecha_publicacion or fecha_documento
+        if not fecha:
+            raise HTTPException(
+                status_code=422,
+                detail="Debe enviar fecha_publicacion (YYYY-MM-DD) o fecha_documento (YYYY-MM-DD, legacy)",
+            )
+        try:
+            datetime.strptime(fecha, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail="fecha_publicacion/fecha_documento debe ser YYYY-MM-DD",
+            )
+        return fecha
+
     async def _procesar_subida(
         db: Session,
         _user: dict,
@@ -134,9 +158,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         id_departamento: int,
         id_provincia: int,
         id_municipio: int,
-        fecha_documento: str,
-        nombre_documento: str,
-        observaciones: str | None,
+        fecha_publicacion: str | None = Form(None),
+        fecha_documento: str | None = Form(None),
+        nombre_documento: str = Form(...),
+        observaciones: str | None = None,
         codigo_documento: str | None = None,
     ) -> dict:
         """Valida el PDF, valida la firma y persiste. Devuelve el documento.
@@ -144,6 +169,7 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         'destino' trae ids resueltos y 'origen' (EDAN|RIDA|DOC_PRECEDENTE)
         segun la ruta que atendio la subida.
         """
+        fecha_documento = _resolver_fecha_publicacion(fecha_publicacion, fecha_documento)
         tipo = service.get_tipo_documento(db, id_tipo_documento)
         if not tipo or not tipo["activo"]:
             raise HTTPException(status_code=400, detail="Tipo de documento no válido o inactivo")
@@ -247,7 +273,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         id_departamento: int = Form(...),
         id_provincia: int = Form(...),
         id_municipio: int = Form(...),
-        fecha_documento: str = Form(..., description="YYYY-MM-DD"),
+        fecha_publicacion: str | None = Form(
+            None, description="Fecha de publicación (YYYY-MM-DD). Si no se envía, se usa fecha_documento."),
+        fecha_documento: str | None = Form(
+            None, description="(Legacy) fecha del documento/publicación. Usar fecha_publicacion."),
         nombre_documento: str = Form(...),
         observaciones: str | None = Form(None, description="Texto libre (opcional)"),
         db: Session = Depends(get_db),
@@ -262,7 +291,8 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
             db=db, _user=_user, file=file, destino=destino,
             id_tipo_documento=id_tipo_documento, id_departamento=id_departamento,
             id_provincia=id_provincia, id_municipio=id_municipio,
-            fecha_documento=fecha_documento, nombre_documento=nombre_documento,
+            fecha_publicacion=fecha_publicacion, fecha_documento=fecha_documento,
+            nombre_documento=nombre_documento,
             observaciones=observaciones,
         )
         return SuccessResponse(message="Documento subido correctamente", data=doc)
@@ -282,7 +312,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         id_departamento: int = Form(...),
         id_provincia: int = Form(...),
         id_municipio: int = Form(...),
-        fecha_documento: str = Form(..., description="YYYY-MM-DD"),
+        fecha_publicacion: str | None = Form(
+            None, description="Fecha de publicación (YYYY-MM-DD). Si no se envía, se usa fecha_documento."),
+        fecha_documento: str | None = Form(
+            None, description="(Legacy) fecha del documento/publicación. Usar fecha_publicacion."),
         nombre_documento: str = Form(...),
         observaciones: str | None = Form(None, description="Texto libre (opcional)"),
         db: Session = Depends(get_db),
@@ -297,7 +330,8 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
             db=db, _user=_user, file=file, destino=destino,
             id_tipo_documento=id_tipo_documento, id_departamento=id_departamento,
             id_provincia=id_provincia, id_municipio=id_municipio,
-            fecha_documento=fecha_documento, nombre_documento=nombre_documento,
+            fecha_publicacion=fecha_publicacion, fecha_documento=fecha_documento,
+            nombre_documento=nombre_documento,
             observaciones=observaciones,
         )
         return SuccessResponse(message="Documento subido correctamente", data=doc)
@@ -309,7 +343,8 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
                              "con vista/consulta a nivel nacional mediante filtros geográficos.\n\n"
                              "**Multipart** (mismos campos que EDAN/RIDA): `file` (PDF, max 50MB), "
                              "`id_tipo_documento`, `id_departamento`, `id_provincia`, `id_municipio`, "
-                             "`fecha_documento` (YYYY-MM-DD), `nombre_documento`, `observaciones` (texto libre, opcional).\n\n"
+                             "`fecha_publicacion` (YYYY-MM-DD) o `fecha_documento` (YYYY-MM-DD, legacy), "
+                             "`nombre_documento`, `observaciones` (texto libre, opcional).\n\n"
                              "**`codigo_documento` (opcional, máx 64)**: clave de rastreo/agrupación tipo "
                              "`id_edan`/`id_evento_rida` para respaldos. Se normaliza a MAYÚSCULAS y NO es única: "
                              "varios documentos pueden compartir el mismo código (expediente). Si no se envía, la "
@@ -324,7 +359,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         id_departamento: int = Form(...),
         id_provincia: int = Form(...),
         id_municipio: int = Form(...),
-        fecha_documento: str = Form(..., description="YYYY-MM-DD"),
+        fecha_publicacion: str | None = Form(
+            None, description="Fecha de publicación (YYYY-MM-DD). Si no se envía, se usa fecha_documento."),
+        fecha_documento: str | None = Form(
+            None, description="(Legacy) fecha del documento/publicación. Usar fecha_publicacion."),
         nombre_documento: str = Form(...),
         observaciones: str | None = Form(None, description="Texto libre (opcional)"),
         codigo_documento: str | None = Form(
@@ -355,7 +393,8 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
             db=db, _user=_user, file=file, destino=destino,
             id_tipo_documento=id_tipo_documento, id_departamento=id_departamento,
             id_provincia=id_provincia, id_municipio=id_municipio,
-            fecha_documento=fecha_documento, nombre_documento=nombre_documento,
+            fecha_publicacion=fecha_publicacion, fecha_documento=fecha_documento,
+            nombre_documento=nombre_documento,
             observaciones=observaciones, codigo_documento=cod,
         )
         return SuccessResponse(message="Documento subido correctamente", data=doc)
@@ -462,8 +501,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
                             "`id_evento_rida` (solo RIDA de ese evento), "
                             "`codigo_documento` (expediente de respaldos, exacto, sin distinguir mayúsculas) y "
                             "`codigo_grupo` (código real del grupo en cualquier origen), "
-                            "`id_tipo_documento`, `id_usuario_subio`, rango `fecha_desde`/`fecha_hasta` (YYYY-MM-DD), "
-                            "`q` (búsqueda en nombre), `tiene_firma_digital`, `include_inactive`.\n\n"
+                            "`id_tipo_documento`, `id_usuario_subio`, rango "
+                            "`fecha_desde`/`fecha_hasta` o `fecha_publicacion_desde`/`fecha_publicacion_hasta` "
+                            "(YYYY-MM-DD, sobre `fecha_documento`), `q` (búsqueda en nombre), "
+                            "`tiene_firma_digital`, `include_inactive`.\n\n"
                             + _CAMPOS_FIRMA)
     def listar_documentos(
         limit: int = Query(50, ge=1, le=200, description="Cantidad a devolver (los más recientes primero)"),
@@ -490,6 +531,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         id_usuario_subio: int | None = Query(None, description="Filtrar por usuario que subió"),
         fecha_desde: str | None = Query(None, description="Fecha documento desde (YYYY-MM-DD)"),
         fecha_hasta: str | None = Query(None, description="Fecha documento hasta (YYYY-MM-DD)"),
+        fecha_publicacion_desde: str | None = Query(
+            None, description="Fecha de publicación desde (YYYY-MM-DD, sobre fecha_documento)"),
+        fecha_publicacion_hasta: str | None = Query(
+            None, description="Fecha de publicación hasta (YYYY-MM-DD, sobre fecha_documento)"),
         q: str | None = Query(None, description="Búsqueda por nombre (ILIKE)"),
         tiene_firma_digital: bool | None = Query(None, description="Filtrar por firma digital"),
         include_inactive: bool = Query(False, description="Incluir documentos inactivos"),
@@ -503,7 +548,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
                 id_edan=id_edan, id_evento_rida=id_evento_rida,
                 id_departamento=id_departamento, id_provincia=id_provincia, id_municipio=id_municipio,
                 id_tipo_documento=id_tipo_documento, id_usuario_subio=id_usuario_subio,
-                fecha_desde=fecha_desde, fecha_hasta=fecha_hasta, nombre_documento_like=q,
+                fecha_desde=fecha_desde, fecha_hasta=fecha_hasta,
+                fecha_publicacion_desde=fecha_publicacion_desde,
+                fecha_publicacion_hasta=fecha_publicacion_hasta,
+                nombre_documento_like=q,
                 tiene_firma_digital=tiene_firma_digital, include_inactive=include_inactive,
                 limit=limit, skip=skip, todos=todos,
             )
@@ -515,7 +563,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
             id_edan=id_edan, id_evento_rida=id_evento_rida,
             id_departamento=id_departamento, id_provincia=id_provincia, id_municipio=id_municipio,
             id_tipo_documento=id_tipo_documento, id_usuario_subio=id_usuario_subio,
-            fecha_desde=fecha_desde, fecha_hasta=fecha_hasta, nombre_documento_like=q,
+            fecha_desde=fecha_desde, fecha_hasta=fecha_hasta,
+            fecha_publicacion_desde=fecha_publicacion_desde,
+            fecha_publicacion_hasta=fecha_publicacion_hasta,
+            nombre_documento_like=q,
             tiene_firma_digital=tiene_firma_digital, include_inactive=include_inactive,
             limit=limit, skip=skip, todos=todos,
         )
@@ -532,7 +583,8 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
                             "**documentos anidados** dentro de cada grupo.\n\n"
                             "Respeta **todos los filtros** del listado general "
                             "(geografía `id_departamento/id_provincia/id_municipio`, "
-                            "`fecha_desde`/`fecha_hasta`, `origen`, `id_tipo_documento`, "
+                            "`fecha_desde`/`fecha_hasta` o `fecha_publicacion_desde`/`fecha_publicacion_hasta` "
+                            "(YYYY-MM-DD, sobre fecha_documento), `origen`, `id_tipo_documento`, "
                             "`q`, `codigo_documento`, `codigo_grupo`, `id_edan`, "
                             "`id_evento_rida`, `id_usuario_subio`, "
                             "`tiene_firma_digital`, `include_inactive`). "
@@ -559,6 +611,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         id_usuario_subio: int | None = Query(None, description="Filtrar por usuario que subió"),
         fecha_desde: str | None = Query(None, description="Fecha documento desde (YYYY-MM-DD)"),
         fecha_hasta: str | None = Query(None, description="Fecha documento hasta (YYYY-MM-DD)"),
+        fecha_publicacion_desde: str | None = Query(
+            None, description="Fecha de publicación desde (YYYY-MM-DD, sobre fecha_documento)"),
+        fecha_publicacion_hasta: str | None = Query(
+            None, description="Fecha de publicación hasta (YYYY-MM-DD, sobre fecha_documento)"),
         q: str | None = Query(None, description="Búsqueda por nombre (ILIKE)"),
         tiene_firma_digital: bool | None = Query(None, description="Filtrar por firma digital"),
         include_inactive: bool = Query(False, description="Incluir documentos inactivos"),
@@ -574,7 +630,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
             id_departamento=id_departamento, id_provincia=id_provincia,
             id_municipio=id_municipio, id_tipo_documento=id_tipo_documento,
             id_usuario_subio=id_usuario_subio, fecha_desde=fecha_desde,
-            fecha_hasta=fecha_hasta, nombre_documento_like=q,
+            fecha_hasta=fecha_hasta,
+            fecha_publicacion_desde=fecha_publicacion_desde,
+            fecha_publicacion_hasta=fecha_publicacion_hasta,
+            nombre_documento_like=q,
             tiene_firma_digital=tiene_firma_digital, include_inactive=include_inactive,
             limite_documentos=limite_documentos,
         )
@@ -672,6 +731,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         id_usuario_subio: int | None = Query(None),
         fecha_desde: str | None = Query(None, description="YYYY-MM-DD"),
         fecha_hasta: str | None = Query(None, description="YYYY-MM-DD"),
+        fecha_publicacion_desde: str | None = Query(
+            None, description="YYYY-MM-DD (sobre fecha_documento)"),
+        fecha_publicacion_hasta: str | None = Query(
+            None, description="YYYY-MM-DD (sobre fecha_documento)"),
         nombre_documento_like: str | None = Query(None, description="ILIKE match"),
         tiene_firma_digital: bool | None = Query(None),
         include_inactive: bool = Query(False),
@@ -688,6 +751,8 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
             id_departamento=id_departamento, id_provincia=id_provincia, id_municipio=id_municipio,
             id_tipo_documento=id_tipo_documento, id_usuario_subio=id_usuario_subio,
             fecha_desde=fecha_desde, fecha_hasta=fecha_hasta,
+            fecha_publicacion_desde=fecha_publicacion_desde,
+            fecha_publicacion_hasta=fecha_publicacion_hasta,
             nombre_documento_like=nombre_documento_like,
             tiene_firma_digital=tiene_firma_digital, include_inactive=include_inactive,
             limit=limit, skip=skip, todos=todos,

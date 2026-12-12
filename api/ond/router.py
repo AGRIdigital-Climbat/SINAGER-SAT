@@ -121,12 +121,14 @@ def declaratorias(
     limit: int = Query(100, ge=1, le=500, description="Cantidad (más recientes primero)"),
     skip: int = Query(0, ge=0, description="Saltar registros"),
     todos: bool = Query(False, description="Devolver todos sin paginar"),
+    incluir_historico: bool = Query(False, description="Incluir histórico no aprobado (EDAN fuera de 3/5 o sin EDAN)"),
     db: Session = Depends(get_db),
 ):
     f = _common_filters(id_tipo_evento=id_tipo_evento, desde=desde, hasta=hasta,
                         id_departamento=id_departamento, id_municipio=id_municipio,
                         nivel=nivel, tipo=tipo)
-    data, total = service.declaratorias(db, f, limit=limit, skip=skip, todos=todos)
+    data, total = service.declaratorias(db, f, limit=limit, skip=skip, todos=todos,
+                                        incluir_historico=incluir_historico)
     return SuccessResponse(message="Declaratorias listadas", data=data, total=total)
 
 
@@ -215,10 +217,12 @@ def proyeccion_riesgo(
     limit: int = Query(100, ge=1, le=500, description="Cantidad (más recientes primero)"),
     skip: int = Query(0, ge=0, description="Saltar registros"),
     todos: bool = Query(False, description="Devolver todos sin paginar"),
+    incluir_historico: bool = Query(False, description="Incluir histórico no aprobado (EDAN fuera de 3/5 o sin EDAN)"),
     db: Session = Depends(get_db),
 ):
     f = {"id_tipo_evento": id_tipo_evento, "trimestre": trimestre}
-    data, total = service.proyeccion_riesgo(db, f, limit=limit, skip=skip, todos=todos)
+    data, total = service.proyeccion_riesgo(db, f, limit=limit, skip=skip, todos=todos,
+                                            incluir_historico=incluir_historico)
     return SuccessResponse(message="Proyección de riesgo generada", data=data, total=total)
 
 
@@ -231,10 +235,12 @@ def auditoria_inconsistentes(
     limit: int = Query(100, ge=1, le=500, description="Cantidad (más recientes primero)"),
     skip: int = Query(0, ge=0, description="Saltar registros"),
     todos: bool = Query(False, description="Devolver todos sin paginar"),
+    incluir_historico: bool = Query(False, description="Incluir histórico no aprobado (EDAN fuera de 3/5 o sin EDAN)"),
     db: Session = Depends(get_db),
 ):
     f = _common_filters(id_tipo_evento=id_tipo_evento, desde=desde, hasta=hasta)
-    data, total = service.auditoria_inconsistentes(db, f, limit=limit, skip=skip, todos=todos)
+    data, total = service.auditoria_inconsistentes(db, f, limit=limit, skip=skip, todos=todos,
+                                                   incluir_historico=incluir_historico)
     return SuccessResponse(message="Auditoría de inconsistentes", data=data, total=total)
 
 
@@ -247,10 +253,12 @@ def cortes(
     limit: int = Query(100, ge=1, le=500, description="Cantidad (más recientes primero)"),
     skip: int = Query(0, ge=0, description="Saltar registros"),
     todos: bool = Query(False, description="Devolver todos sin paginar"),
+    incluir_historico: bool = Query(False, description="No aplica: el corte no tiene vínculo EDAN (se acepta por uniformidad)"),
     db: Session = Depends(get_db),
 ):
     f = _common_filters(id_tipo_evento=id_tipo_evento, desde=desde, hasta=hasta)
-    data, total = service.cortes(db, f, limit=limit, skip=skip, todos=todos)
+    data, total = service.cortes(db, f, limit=limit, skip=skip, todos=todos,
+                                 incluir_historico=incluir_historico)
     return SuccessResponse(message="Cortes listados", data=data, total=total)
 
 
@@ -338,11 +346,13 @@ def rida_stock(
     limit: int = Query(100, ge=1, le=500, description="Cantidad (más recientes primero)"),
     skip: int = Query(0, ge=0, description="Saltar registros"),
     todos: bool = Query(False, description="Devolver todos sin paginar"),
+    incluir_historico: bool = Query(False, description="No aplica: el stock no tiene vínculo EDAN (se acepta por uniformidad)"),
     db: Session = Depends(get_db),
 ):
     f = {"id_almacen": id_almacen, "id_articulo": id_articulo,
          "id_departamento": id_departamento, "id_municipio": id_municipio}
-    data, total = service.rida_stock(db, f, limit=limit, skip=skip, todos=todos)
+    data, total = service.rida_stock(db, f, limit=limit, skip=skip, todos=todos,
+                                     incluir_historico=incluir_historico)
     return SuccessResponse(message="Stock RIDA listado", data=data, total=total)
 
 
@@ -441,7 +451,8 @@ def rida_apoyos(
     f["id_modalidad"] = id_modalidad
     f["motor"] = motor
     f["etapa"] = etapa
-    data = service.rida_apoyos(db, f, agrupar_por=agrupar_por, limit=limit, skip=skip, todos=todos)
+    data = service.rida_apoyos(db, f, agrupar_por=agrupar_por, limit=limit, skip=skip, todos=todos,
+                               incluir_historico=incluir_historico)
     return SuccessResponse(message="Apoyos RIDA resumidos", data=data.get("items"), total=data.get("total"))
 
 
@@ -481,6 +492,7 @@ def ond_rida_apoyos_externos(
     limit: int = Query(100, ge=1, le=500, description="Cantidad (más recientes primero)"),
     skip: int = Query(0, ge=0, description="Saltar registros"),
     todos: bool = Query(False, description="Devolver todos sin paginar"),
+    incluir_historico: bool = Query(False, description="Incluir histórico no aprobado (EDAN fuera de 3/5 o sin EDAN)"),
     db: Session = Depends(get_db),
 ):
     f = {
@@ -488,7 +500,8 @@ def ond_rida_apoyos_externos(
         "id_departamento": id_departamento, "id_municipio": id_municipio, "id_familia": id_familia,
         "id_articulo": id_articulo, "desde": desde, "hasta": hasta,
     }
-    data, total = service.ond_rida_apoyos_externos(db, f, limit=limit, skip=skip, todos=todos)
+    data, total = service.ond_rida_apoyos_externos(db, f, limit=limit, skip=skip, todos=todos,
+                                                   incluir_historico=incluir_historico)
     return SuccessResponse(message="Apoyos externos RIDA reportados", data=data, total=total)
 
 
@@ -508,6 +521,7 @@ def ond_rida_evidencias(
     limit: int = Query(100, ge=1, le=500, description="Cantidad (más recientes primero)"),
     skip: int = Query(0, ge=0, description="Saltar registros"),
     todos: bool = Query(False, description="Devolver todos sin paginar"),
+    incluir_historico: bool = Query(False, description="Incluir histórico no aprobado (EDAN fuera de 3/5 o sin EDAN)"),
     db: Session = Depends(get_db),
 ):
     f = {
@@ -515,7 +529,8 @@ def ond_rida_evidencias(
         "id_solicitud": id_solicitud, "id_evento_rida": id_evento_rida, "tipo_entrega": tipo_entrega,
         "fuente": fuente, "dispositivo_id": dispositivo_id,
     }
-    data, total = service.rida_evidencias(db, f, evidencia=evidencia, limit=limit, skip=skip, todos=todos)
+    data, total = service.rida_evidencias(db, f, evidencia=evidencia, limit=limit, skip=skip, todos=todos,
+                                          incluir_historico=incluir_historico)
     return SuccessResponse(message="Evidencias RIDA listadas", data=data, total=total)
 
 
@@ -533,13 +548,15 @@ def ond_rida_offline_sync(
     limit: int = Query(100, ge=1, le=500, description="Cantidad (más recientes primero)"),
     skip: int = Query(0, ge=0, description="Saltar registros"),
     todos: bool = Query(False, description="Devolver todos sin paginar"),
+    incluir_historico: bool = Query(False, description="Incluir histórico no aprobado (EDAN fuera de 3/5 o sin EDAN)"),
     db: Session = Depends(get_db),
 ):
     f = {
         "desde": desde, "hasta": hasta, "id_departamento": id_departamento, "id_municipio": id_municipio,
         "id_entrega": id_entrega, "sync_status": sync_status, "fuente": fuente, "dispositivo_id": dispositivo_id,
     }
-    data, total = service.rida_offline_sync(db, f, limit=limit, skip=skip, todos=todos)
+    data, total = service.rida_offline_sync(db, f, limit=limit, skip=skip, todos=todos,
+                                           incluir_historico=incluir_historico)
     return SuccessResponse(message="Sync offline RIDA listado", data=data, total=total)
 
 
@@ -557,6 +574,7 @@ def ond_rida_rehabilitacion(
     limit: int = Query(100, ge=1, le=500, description="Cantidad (más recientes primero)"),
     skip: int = Query(0, ge=0, description="Saltar registros"),
     todos: bool = Query(False, description="Devolver todos sin paginar"),
+    incluir_historico: bool = Query(False, description="Incluir histórico no aprobado (EDAN fuera de 3/5 o sin EDAN)"),
     db: Session = Depends(get_db),
 ):
     f = {
@@ -564,7 +582,8 @@ def ond_rida_rehabilitacion(
         "id_solicitud": id_solicitud, "id_evento_rida": id_evento_rida, "id_modalidad": id_modalidad,
         "etapa": etapa,
     }
-    data, total = service.rida_rehabilitacion(db, f, limit=limit, skip=skip, todos=todos)
+    data, total = service.rida_rehabilitacion(db, f, limit=limit, skip=skip, todos=todos,
+                                              incluir_historico=incluir_historico)
     return SuccessResponse(message="Rehabilitación e insumos reportada", data=data, total=total)
 
 
@@ -580,11 +599,13 @@ def ond_rida_operacion(
     limit: int = Query(100, ge=1, le=500, description="Cantidad (más relevantes primero)"),
     skip: int = Query(0, ge=0, description="Saltar registros"),
     todos: bool = Query(False, description="Devolver todos sin paginar"),
+    incluir_historico: bool = Query(False, description="Incluir histórico no aprobado (EDAN fuera de 3/5 o sin EDAN)"),
     db: Session = Depends(get_db),
 ):
     f = _common_filters(id_tipo_evento=id_tipo_evento, desde=desde, hasta=hasta,
                         id_departamento=id_departamento, id_municipio=id_municipio)
-    data, total = service.rida_operacion(db, f, motor=motor, limit=limit, skip=skip, todos=todos)
+    data, total = service.rida_operacion(db, f, motor=motor, limit=limit, skip=skip, todos=todos,
+                                         incluir_historico=incluir_historico)
     return SuccessResponse(message="Operación RIDA resumida", data=data, total=total)
 
 
@@ -600,13 +621,15 @@ def ond_rida_maquinaria(
     limit: int = Query(100, ge=1, le=500, description="Cantidad (más recientes primero)"),
     skip: int = Query(0, ge=0, description="Saltar registros"),
     todos: bool = Query(False, description="Devolver todos sin paginar"),
+    incluir_historico: bool = Query(False, description="Incluir histórico no aprobado (EDAN fuera de 3/5 o sin EDAN)"),
     db: Session = Depends(get_db),
 ):
     f = {
         "desde": desde, "hasta": hasta, "id_departamento": id_departamento, "id_municipio": id_municipio,
         "id_evento_rida": id_evento_rida, "id_solicitud": id_solicitud,
     }
-    data, total = service.rida_maquinaria(db, f, limit=limit, skip=skip, todos=todos)
+    data, total = service.rida_maquinaria(db, f, limit=limit, skip=skip, todos=todos,
+                                          incluir_historico=incluir_historico)
     return SuccessResponse(message="Maquinaria RIDA listada", data=data, total=total)
 
 
@@ -642,7 +665,7 @@ def ond_edanes(
         "fecha_evento_hasta": hasta,
     }
     if not incluir_historico:
-        f["id_estado"] = 3
+        f["id_estados"] = [3, 5]
     user = {"id_usuario": None, "id_rol": 1,
             "id_departamento": None, "id_municipio": None}
     data, total = svc_edan.listar_edans_nuevo(
@@ -675,7 +698,7 @@ def ond_edanes_detallado(
         "fecha_evento_hasta": hasta,
     }
     if not incluir_historico:
-        f["id_estado"] = 3
+        f["id_estados"] = [3, 5]
     user = {"id_usuario": None, "id_rol": 1,
             "id_departamento": None, "id_municipio": None}
     data, total = svc_edan.listar_edans_nuevo(

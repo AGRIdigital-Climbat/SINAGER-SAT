@@ -10,7 +10,7 @@ from . import service
 
 
 def _tiene_permiso_sistema(db: Session, id_rol: int, accion: str) -> bool:
-    if id_rol == 1:
+    if id_rol in (1, 2):
         return True
     result = db.execute(
         text("""
@@ -307,6 +307,8 @@ def create_usuarios_router(open_catalogos: bool = False) -> APIRouter:
 
     @router.post("/", status_code=201, tags=[TAG_USR], response_model=DataItemResponse[UsuarioResponse])
     def crear_usuario(data: UsuarioCreate, db: Session = Depends(get_db), _ua=Depends(permiso_required("SISTEMA", "CREATE"))):
+        if data.id_rol == 1 and _ua["id_rol"] != 1:
+            raise HTTPException(status_code=403, detail="Solo superadmin puede crear usuarios con rol administrador (id_rol=1)")
         try:
             id = service.create_usuario(db, data.model_dump())
             result = service.get_usuario(db, id)
@@ -336,7 +338,7 @@ def create_usuarios_router(open_catalogos: bool = False) -> APIRouter:
             )
 
         try:
-            resultado = service.importar_usuarios_excel(db, contents, file.filename)
+            resultado = service.importar_usuarios_excel(db, contents, file.filename, _ua)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
@@ -361,6 +363,8 @@ def create_usuarios_router(open_catalogos: bool = False) -> APIRouter:
                 summary="Administrar cuenta (contraseña, rol, estado) — solo SISTEMA UPDATE")
     def administrar_cuenta(id: int, data: UsuarioAdminUpdate, db: Session = Depends(get_db),
                            _ua=Depends(permiso_required("SISTEMA", "UPDATE"))):
+        if data.id_rol == 1 and _ua["id_rol"] != 1:
+            raise HTTPException(status_code=403, detail="Solo superadmin puede asignar el rol administrador (id_rol=1)")
         try:
             result = service.update_usuario(db, id, data.model_dump(exclude_unset=True))
             if not result:

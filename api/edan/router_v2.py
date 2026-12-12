@@ -49,7 +49,7 @@ TAG_NECESIDAD_HUMANITARIA = "EDAN_LOCALIDADES > Necesidades Humanitarias"
 TAG_DOCUMENTO = "EDAN_LOCALIDADES > edan_local_completo"
 TAG_BUSCAR = "EDAN_LOCALIDADES > Buscar"
 
-ROLES_LOCALES = (6, 7)  # UGR municipio + Responsable local
+ROLES_LOCALES = (1, 6, 7)  # UGR municipio + Responsable local + superadmin
 
 PATH_TO_SCHEMA = {
     "impacto-poblacion": ImpactoPoblacion,

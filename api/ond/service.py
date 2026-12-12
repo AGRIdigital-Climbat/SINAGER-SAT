@@ -42,7 +42,7 @@ def _apply_legal(where: str, incluir_historico: bool) -> str:
     if incluir_historico:
         return where
     cond = ("l.id_edan IS NOT NULL AND EXISTS ("
-            "SELECT 1 FROM edan.edan e WHERE e.id_edan = l.id_edan AND e.id_estado = 3)")
+            "SELECT 1 FROM edan.edan e WHERE e.id_edan = l.id_edan AND e.id_estado IN (3, 5))")
     if where.strip():
         return where + " AND " + cond
     return " WHERE " + cond
@@ -55,10 +55,14 @@ def _fecha_corte(db: Session) -> str:
     return str(v) if v is not None else None
 
 
-def _decl_where(f: dict | None) -> tuple[str, dict]:
+def _decl_where(f: dict | None, incluir_historico: bool = False) -> tuple[str, dict]:
     f = f or {}
     conds = []
     params = {}
+    if not incluir_historico:
+        conds.append(
+            "dc.id_edan IS NOT NULL AND EXISTS ("
+            "SELECT 1 FROM edan.edan e WHERE e.id_edan = dc.id_edan AND e.id_estado IN (3, 5))")
     if f.get("id_tipo_evento") is not None:
         conds.append("dc.id_tipo_evento = :id_tipo_evento")
         params["id_tipo_evento"] = f["id_tipo_evento"]
@@ -153,7 +157,7 @@ def indicadores(db: Session, f: dict | None = None, incluir_historico: bool = Fa
     ev_count = _scalar(db, ev_sql, params) or 0
 
     # declaratorias (cruce repositorio)
-    dw, dp = _decl_where(f)
+    dw, dp = _decl_where(f, incluir_historico)
     decl = _rows(db, f"""
         SELECT
             COUNT(*) FILTER (WHERE nivel='departamental' AND tipo='desastre') AS desastre_departamental,
@@ -284,7 +288,7 @@ def por_departamento(db: Session, f: dict | None = None, limit: int = 100, skip:
     ev_map = {r.get("id_departamento"): r for r in ev_rows}
 
     # declaratorias por depto
-    dw, dp = _decl_where(f)
+    dw, dp = _decl_where(f, incluir_historico)
     decl_rows = _rows(db, f"""
         SELECT dc.id_departamento,
             COUNT(*) FILTER (WHERE dc.nivel='departamental' AND dc.tipo='desastre') AS desastre_departamental,
@@ -557,7 +561,7 @@ def por_evento(db: Session, f: dict | None = None, limit: int = 100, skip: int =
     """, params)
     ev_map = {r.get("id_tipo_evento"): r for r in ev_rows}
 
-    dw, dp = _decl_where(f)
+    dw, dp = _decl_where(f, incluir_historico)
     decl_rows = _rows(db, f"""
         SELECT ed.id_tipo_evento,
             COUNT(*) FILTER (WHERE dc.nivel='departamental' AND dc.tipo='desastre') AS desastre_departamental,
@@ -615,9 +619,10 @@ def por_evento(db: Session, f: dict | None = None, limit: int = 100, skip: int =
         })
     return out, int(total)
 
-def declaratorias(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+def declaratorias(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
+                  incluir_historico: bool = False):
     f = f or {}
-    dw, dp = _decl_where(f)
+    dw, dp = _decl_where(f, incluir_historico)
     page = "" if todos else " LIMIT :limit OFFSET :skip"
     qp = {**dp, "limit": limit, "skip": skip} if not todos else dp
     total = _scalar(db, f"SELECT COUNT(*) FROM ond.v_declaratorias dc WHERE {dw}", dp) or 0
@@ -625,7 +630,8 @@ def declaratorias(db: Session, f: dict | None = None, limit: int = 100, skip: in
         SELECT dc.id_documento, dc.nivel, dc.tipo, dc.fecha_promulgacion,
                dc.nombre_documento, dc.codigo_documento, dc.id_departamento,
                dc.departamento, dc.id_municipio, dc.municipio, dc.codigo_ine_municipio,
-               dc.id_edan, dc.id_evento_rida, dc.id_tipo_evento, dc.evento, dc.multievento
+               dc.id_edan, dc.id_evento_rida, dc.id_tipo_evento, dc.evento, dc.multievento,
+               dc.origen, dc.codigo_edan, dc.id_estado, dc.estado_edan
         FROM ond.v_declaratorias dc
         WHERE {dw}
         ORDER BY dc.fecha_promulgacion DESC NULLS LAST, dc.id_documento DESC
@@ -639,6 +645,7 @@ def declaratorias(db: Session, f: dict | None = None, limit: int = 100, skip: in
             "tipo": r.get("tipo"),
             "numero_ley_decreto": r.get("codigo_documento") or r.get("nombre_documento"),
             "fecha_promulgacion": str(r.get("fecha_promulgacion")) if r.get("fecha_promulgacion") else None,
+            "fecha_publicacion": str(r.get("fecha_promulgacion")) if r.get("fecha_promulgacion") else None,
             "departamento": {
                 "id": r.get("id_departamento"),
                 "codigo_ine": None,
@@ -655,6 +662,12 @@ def declaratorias(db: Session, f: dict | None = None, limit: int = 100, skip: in
                 "nombre": r.get("evento"),
             } if r.get("id_tipo_evento") else r.get("evento"),
             "multievento": bool(r.get("multievento")),
+            "id_edan": r.get("id_edan"),
+            "id_evento_rida": r.get("id_evento_rida"),
+            "codigo_edan": r.get("codigo_edan"),
+            "id_estado": r.get("id_estado"),
+            "estado_edan": r.get("estado_edan"),
+            "origen": r.get("origen"),
             "fuente": "Repositorio (OND)",
         })
     return out, int(total)
@@ -666,7 +679,7 @@ def atenciones_resumen(db: Session, f: dict | None = None, incluir_historico: bo
     conds = ["s.id_evento_rida IS NOT NULL"]
     params = {}
     if not incluir_historico:
-        conds.append("ev.id_edan IS NOT NULL AND ed.id_estado = 3")
+        conds.append("ev.id_edan IS NOT NULL AND ed.id_estado IN (3, 5)")
     if f.get("id_departamento") is not None:
         conds.append("s.id_departamento = :id_departamento")
         params["id_departamento"] = f["id_departamento"]
@@ -716,7 +729,7 @@ def atenciones_entregas(db: Session, f: dict | None = None, limit: int = 100, sk
     conds = ["s.id_evento_rida IS NOT NULL"]
     params = {}
     if not incluir_historico:
-        conds.append("ev.id_edan IS NOT NULL AND ed.id_estado = 3")
+        conds.append("ev.id_edan IS NOT NULL AND ed.id_estado IN (3, 5)")
     if f.get("id_departamento") is not None:
         conds.append("s.id_departamento = :id_departamento")
         params["id_departamento"] = f["id_departamento"]
@@ -790,7 +803,7 @@ def solicitudes_pendientes(db: Session, f: dict | None = None, limit: int = 100,
     conds = ["s.etapa NOT IN ('ENTREGADA','CERRADA')"]
     params = {}
     if not incluir_historico:
-        conds.append("EXISTS (SELECT 1 FROM rida.evento_rida ev JOIN edan.edan ed ON ed.id_edan = ev.id_edan WHERE ev.id_evento_rida = s.id_evento_rida AND ed.id_estado = 3)")
+        conds.append("EXISTS (SELECT 1 FROM rida.evento_rida ev JOIN edan.edan ed ON ed.id_edan = ev.id_edan WHERE ev.id_evento_rida = s.id_evento_rida AND ed.id_estado IN (3, 5))")
     if f.get("id_departamento") is not None:
         conds.append("s.id_departamento = :id_departamento")
         params["id_departamento"] = f["id_departamento"]
@@ -857,7 +870,7 @@ def trazabilidad(db: Session, f: dict | None = None, incluir_historico: bool = F
     conds = ["fr.id_evento_rida IS NOT NULL"]
     params = {}
     if not incluir_historico:
-        conds.append("ed.id_estado = 3")
+        conds.append("ed.id_estado IN (3, 5)")
     if f.get("id_tipo_evento") is not None:
         conds.append("ed.id_tipo_evento = :id_tipo_evento")
         params["id_tipo_evento"] = f["id_tipo_evento"]
@@ -917,7 +930,7 @@ def situacion_nacional(db: Session, f: dict | None = None, incluir_historico: bo
         af_where = ""
     else:
         af_where = (" WHERE l.id_edan IS NOT NULL AND EXISTS ("
-                    "SELECT 1 FROM edan.edan e WHERE e.id_edan = l.id_edan AND e.id_estado = 3)")
+                    "SELECT 1 FROM edan.edan e WHERE e.id_edan = l.id_edan AND e.id_estado IN (3, 5))")
     af = _rows(db, f"""
         SELECT te.id_tipo_evento AS evento_id, te.nombre AS evento_nombre,
                COUNT(DISTINCT l.id_municipio) AS municipios,
@@ -928,13 +941,19 @@ def situacion_nacional(db: Session, f: dict | None = None, incluir_historico: bo
         {af_where}
         GROUP BY te.id_tipo_evento, te.nombre ORDER BY te.nombre
     """)
-    decl = _rows(db, "SELECT nivel, tipo, COUNT(*) AS cantidad FROM ond.v_declaratorias GROUP BY nivel, tipo")
+    dw, dp = _decl_where(f, incluir_historico)
+    decl = _rows(db, f"""
+        SELECT nivel, tipo, COUNT(*) AS cantidad
+        FROM ond.v_declaratorias dc
+        WHERE {dw}
+        GROUP BY nivel, tipo
+    """, dp)
     for r in af:
         r["evento"] = {
             "id": r.get("evento_id"),
             "nombre": r.get("evento_nombre"),
         } if r.get("evento_id") else r.get("evento_nombre")
-    atn = atenciones_resumen(db, {"desde": None, "hasta": None})
+    atn = atenciones_resumen(db, {"desde": None, "hasta": None}, incluir_historico=incluir_historico)
     return {
         "fecha_corte": fecha_corte,
         "afectacion_por_evento": af,
@@ -946,7 +965,8 @@ def situacion_nacional(db: Session, f: dict | None = None, incluir_historico: bo
     }
 
 
-def proyeccion_riesgo(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+def proyeccion_riesgo(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
+                      incluir_historico: bool = False):
     f = f or {}
     # recurrence: count events by municipality from EDAN
     params = {}
@@ -955,6 +975,7 @@ def proyeccion_riesgo(db: Session, f: dict | None = None, limit: int = 100, skip
         conds.append("l.id_tipo_evento = :id_tipo_evento")
         params["id_tipo_evento"] = f["id_tipo_evento"]
     where = (" WHERE " + " AND ".join(conds)) if conds else ""
+    where = _apply_legal(where, incluir_historico)
     page = "" if todos else " LIMIT :limit OFFSET :skip"
     qp = {**params, "limit": limit, "skip": skip} if not todos else params
     rows = _rows(db, f"""
@@ -988,7 +1009,8 @@ def proyeccion_riesgo(db: Session, f: dict | None = None, limit: int = 100, skip
     return rows, int(total)
 
 
-def auditoria_inconsistentes(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+def auditoria_inconsistentes(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
+                             incluir_historico: bool = False):
     f = f or {}
     # from import log
     params = {}
@@ -1016,6 +1038,7 @@ def auditoria_inconsistentes(db: Session, f: dict | None = None, limit: int = 10
             })
     # additional rule-based detection on edan_localidades
     w, p = _where_localidades(f)
+    w = _apply_legal(w, incluir_historico)
     bad = _rows(db, f"""
         SELECT l.id_edan_localidad, l.origen_id, l.procedencia, l.id_municipio,
                l.total_familias_afectadas, l.total_familias_damnificadas
@@ -1074,7 +1097,8 @@ def auditoria_inconsistentes(db: Session, f: dict | None = None, limit: int = 10
     return out, total
 
 
-def cortes(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+def cortes(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
+           incluir_historico: bool = False):
     f = f or {}
     conds = []
     params = {}
@@ -1106,7 +1130,7 @@ def _rida_where(f: dict | None = None, incluir_historico: bool = False, alias: s
     conds = [f"{alias}.id_evento_rida IS NOT NULL"]
     params = {}
     if not incluir_historico:
-        conds.append(f"EXISTS (SELECT 1 FROM rida.evento_rida ev JOIN edan.edan ed ON ed.id_edan = ev.id_edan WHERE ev.id_evento_rida = {alias}.id_evento_rida AND ed.id_estado = 3)")
+        conds.append(f"EXISTS (SELECT 1 FROM rida.evento_rida ev JOIN edan.edan ed ON ed.id_edan = ev.id_edan WHERE ev.id_evento_rida = {alias}.id_evento_rida AND ed.id_estado IN (3, 5))")
     if f.get("id_departamento") is not None:
         conds.append(f"{alias}.id_departamento = :id_departamento")
         params["id_departamento"] = f["id_departamento"]
@@ -1132,6 +1156,16 @@ def _rida_where(f: dict | None = None, incluir_historico: bool = False, alias: s
         conds.append("ed.fecha_evento <= :hasta")
         params["hasta"] = f["hasta"]
     return " AND ".join(conds), params
+
+
+def _evento_aprobado_exists(evento_expr: str, incluir_historico: bool) -> str | None:
+    if incluir_historico:
+        return None
+    return (
+        "EXISTS (SELECT 1 FROM rida.evento_rida ev "
+        "JOIN edan.edan ed ON ed.id_edan = ev.id_edan "
+        f"WHERE ev.id_evento_rida = {evento_expr} AND ed.id_estado IN (3, 5))"
+    )
 
 
 def rida_kpi(db: Session, f: dict | None = None, incluir_historico: bool = False):
@@ -1343,7 +1377,8 @@ def rida_procesos(db: Session, f: dict | None = None, incluir_historico: bool = 
     return sorted(grouped.values(), key=lambda x: (str(x["motor"]), str(x["etapa"]), str(x["estado_global"])))
 
 
-def rida_stock(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+def rida_stock(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
+               incluir_historico: bool = False):
     f = f or {}
     conds = ["1=1"]
     params = {}
@@ -1577,11 +1612,12 @@ def rida_beneficiarios(db: Session, f: dict | None = None, limit: int = 100, ski
     return {"items": out, "total": int(total)}
 
 
-def rida_apoyos(db: Session, f: dict | None = None, agrupar_por: str = "familia", limit: int = 100, skip: int = 0, todos: bool = False):
+def rida_apoyos(db: Session, f: dict | None = None, agrupar_por: str = "familia", limit: int = 100, skip: int = 0,
+                todos: bool = False, incluir_historico: bool = False):
     f = f or {}
     # Event/scope/motor filters come from RIDA; desde/hasta apply to the delivery date.
     fe = {k: v for k, v in f.items() if k not in ("desde", "hasta")}
-    where_event, params = _rida_where(fe, incluir_historico=True, alias="s")
+    where_event, params = _rida_where(fe, incluir_historico=incluir_historico, alias="s")
     conds = [where_event]
     if f.get("desde"):
         conds.append("e.fecha_entrega >= :desde")
@@ -1668,7 +1704,8 @@ def ond_rida_donantes(db: Session, f: dict | None = None, incluir_historico: boo
     return rows
 
 
-def ond_rida_apoyos_externos(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+def ond_rida_apoyos_externos(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
+                             incluir_historico: bool = False):
     f = f or {}
     # Reuse apoyo_externo filters; desde/hasta are delivery/support dates.
     conds = ["1=1"]
@@ -1700,15 +1737,23 @@ def ond_rida_apoyos_externos(db: Session, f: dict | None = None, limit: int = 10
     if f.get("hasta"):
         conds.append("ae.fecha_apoyo <= :hasta")
         params["hasta"] = f["hasta"]
+    aprobado = _evento_aprobado_exists("COALESCE(ae.id_evento_rida, s.id_evento_rida)", incluir_historico)
+    if aprobado:
+        conds.append(aprobado)
     where = " AND ".join(conds)
     page = "" if todos else " LIMIT :limit OFFSET :skip"
     qp = {**params, "limit": limit, "skip": skip} if not todos else params
-    total = _scalar(db, f"SELECT COUNT(*) FROM rida.apoyo_externo ae WHERE {where}", params) or 0
+    total = _scalar(db, f"""
+        SELECT COUNT(*) FROM rida.apoyo_externo ae
+        LEFT JOIN rida.solicitud s ON s.id_solicitud = ae.id_solicitud
+        WHERE {where}
+    """, params) or 0
     rows = _rows(db, f"""
         SELECT ae.*, COALESCE(p.nombre, ae.donante_nombre) AS donante, p.tipo_donante,
                mun.nombre AS municipio_nombre, dep.nombre AS departamento_nombre,
                art.nombre AS articulo_nombre
         FROM rida.apoyo_externo ae
+        LEFT JOIN rida.solicitud s ON s.id_solicitud = ae.id_solicitud
         LEFT JOIN rida.proveedor p ON p.id_proveedor = ae.id_proveedor
         LEFT JOIN shared.municipio mun ON mun.id = ae.id_municipio
         LEFT JOIN shared.departamento dep ON dep.id = ae.id_departamento
@@ -1721,7 +1766,7 @@ def ond_rida_apoyos_externos(db: Session, f: dict | None = None, limit: int = 10
 
 
 def rida_evidencias(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
-                    evidencia: str | None = None):
+                    evidencia: str | None = None, incluir_historico: bool = False):
     f = f or {}
     conds = ["1=1"]
     params = {}
@@ -1756,6 +1801,9 @@ def rida_evidencias(db: Session, f: dict | None = None, limit: int = 100, skip: 
     if f.get("hasta"):
         conds.append("eb.hora_dispositivo <= (:hasta::date + interval '1 day')")
         params["hasta"] = f["hasta"]
+    aprobado = _evento_aprobado_exists("s.id_evento_rida", incluir_historico)
+    if aprobado:
+        conds.append(aprobado)
     where = " AND ".join(conds)
     page = "" if todos else " LIMIT :limit OFFSET :skip"
     qp = {**params, "limit": limit, "skip": skip} if not todos else params
@@ -1789,7 +1837,8 @@ def rida_evidencias(db: Session, f: dict | None = None, limit: int = 100, skip: 
     return rows, int(total)
 
 
-def rida_offline_sync(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+def rida_offline_sync(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
+                      incluir_historico: bool = False):
     f = f or {}
     conds = ["1=1"]
     params = {}
@@ -1817,6 +1866,9 @@ def rida_offline_sync(db: Session, f: dict | None = None, limit: int = 100, skip
     if f.get("hasta"):
         conds.append("ee.hora_servidor <= (:hasta::date + interval '1 day')")
         params["hasta"] = f["hasta"]
+    aprobado = _evento_aprobado_exists("s.id_evento_rida", incluir_historico)
+    if aprobado:
+        conds.append(aprobado)
     where = " AND ".join(conds)
     joins = """
         FROM rida.entrega_evidencia ee
@@ -1842,9 +1894,10 @@ def rida_offline_sync(db: Session, f: dict | None = None, limit: int = 100, skip
     return rows, int(total)
 
 
-def rida_rehabilitacion(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+def rida_rehabilitacion(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
+                        incluir_historico: bool = False):
     f = f or {}
-    conds = ["e.tipo = 'INSUMOS_REHABILITACION' OR mod.codigo = 'REHABILITACION_INSUMOS'"]
+    conds = ["(e.tipo = 'INSUMOS_REHABILITACION' OR mod.codigo = 'REHABILITACION_INSUMOS')"]
     params = {}
     if f.get("id_departamento"):
         conds.append("s.id_departamento = :id_departamento")
@@ -1870,6 +1923,9 @@ def rida_rehabilitacion(db: Session, f: dict | None = None, limit: int = 100, sk
     if f.get("hasta"):
         conds.append("e.fecha_salida <= :hasta")
         params["hasta"] = f["hasta"]
+    aprobado = _evento_aprobado_exists("s.id_evento_rida", incluir_historico)
+    if aprobado:
+        conds.append(aprobado)
     where = " AND ".join(conds)
     joins = """
         FROM rida.entrega e
@@ -1914,7 +1970,8 @@ def rida_rehabilitacion(db: Session, f: dict | None = None, limit: int = 100, sk
     return rows, int(total)
 
 
-def rida_maquinaria(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False):
+def rida_maquinaria(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
+                    incluir_historico: bool = False):
     f = f or {}
     conds = ["1=1"]
     params = {}
@@ -1936,6 +1993,9 @@ def rida_maquinaria(db: Session, f: dict | None = None, limit: int = 100, skip: 
     if f.get("hasta"):
         conds.append("em.fecha_desde <= (:hasta::date + interval '1 day')")
         params["hasta"] = f["hasta"]
+    aprobado = _evento_aprobado_exists("s.id_evento_rida", incluir_historico)
+    if aprobado:
+        conds.append(aprobado)
     where = " AND ".join(conds)
     joins = """
         FROM rida.entrega_maquinaria em
@@ -1959,7 +2019,8 @@ def rida_maquinaria(db: Session, f: dict | None = None, limit: int = 100, skip: 
     return rows, int(total)
 
 
-def rida_operacion(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False, motor: str | None = None):
+def rida_operacion(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
+                   motor: str | None = None, incluir_historico: bool = False):
     f = f or {}
     conds = ["s.id_modalidad <> 4", "cm.activo = TRUE"]
     params = {}
@@ -1981,6 +2042,9 @@ def rida_operacion(db: Session, f: dict | None = None, limit: int = 100, skip: i
     if f.get("hasta"):
         conds.append("s.fecha_inicio <= (:hasta::date + interval '1 day')")
         params["hasta"] = f["hasta"]
+    aprobado = _evento_aprobado_exists("ev.id_evento_rida", incluir_historico)
+    if aprobado:
+        conds.append(aprobado)
     where = " AND ".join(conds)
     base_query = f"""
         SELECT

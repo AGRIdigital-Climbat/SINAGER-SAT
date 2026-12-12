@@ -16,8 +16,8 @@ TAG_EDAN            = "EDAN"
 TAG_EDAN_LOCALIDADES = "EDAN_LOCALIDADES"
 
 # Roles que solo acceden a sus propios registros (patrón REA)
-ROLES_LOCALES = (6, 7)          # CRUD localidades (UGR municipio + Responsable local)
-ROLES_EDAN_CREA = (6,)          # Solo UGR municipio crea EDAN consolidado
+ROLES_LOCALES = (1, 6, 7)          # CRUD localidades (UGR municipio + Responsable local + superadmin)
+ROLES_EDAN_CREA = (1, 6)          # Solo UGR municipio y superadmin crean EDAN consolidado
 ROLES_LECTURA = (6, 7, 8)       # Lectura (incluye alcalde)
 
 
@@ -762,7 +762,7 @@ def crear_localidad(id: int, data: LocalidadCreate, db: Session = Depends(get_db
 def actualizar_localidad(id: int, id_localidad: int, data: LocalidadUpdate,
                          db: Session = Depends(get_db), _user=Depends(get_current_user)):
     try:
-        result = service.update_localidad(db, id_localidad, data.model_dump())
+        result = service.update_localidad(db, id_localidad, data.model_dump(), _user)
     except Exception as e:
         db.rollback()
         raise _db_error(e)
@@ -923,8 +923,8 @@ async def crear_danos_agricultura_con_foto(
     file: UploadFile = File(...),
     tipo_cultivo: str = Form(""),
     id_cultivo: int | None = Form(None),
-    hectareas_afectadas: int = Form(0),
-    hectareas_perdidas: int = Form(0),
+    hectareas_afectadas: float = Form(0.0),
+    hectareas_perdidas: float = Form(0.0),
     necesidades_inmediatas: str = Form(""),
     observaciones: str = Form(""),
     coordenada_lat: float | None = Form(None),

@@ -691,7 +691,7 @@ def _resolver_geografia(db: Session, idx: dict, depto: str, prov: str, muni: str
     return id_departamento, id_provincia, id_municipio
 
 
-def importar_usuarios_excel(db: Session, contents: bytes, nombre_archivo: str = "usuarios.xlsx") -> dict:
+def importar_usuarios_excel(db: Session, contents: bytes, nombre_archivo: str = "usuarios.xlsx", usuario_actual: dict | None = None) -> dict:
     """
     Lee un .xlsx y crea usuarios en masa.
 
@@ -703,6 +703,7 @@ def importar_usuarios_excel(db: Session, contents: bytes, nombre_archivo: str = 
       - contraseña inicial = Celular, hasheada con bcrypt (nunca en texto plano)
       - Rol y geografía se resuelven por nombre (insensible a acentos/mayúsculas)
       - La cadena geográfica municipio→provincia→departamento se valida en la BD
+      - Solo superadmin (id_rol=1) puede importar usuarios con rol 1
 
     Devuelve un resumen con totales y detalle de errores por fila.
     """
@@ -792,6 +793,10 @@ def importar_usuarios_excel(db: Session, contents: bytes, nombre_archivo: str = 
         # 3) Rol y geografía
         try:
             id_rol = _resolver_rol(idx_roles, _valor("rol"))
+            if id_rol == 1 and (usuario_actual is None or usuario_actual.get("id_rol") != 1):
+                registros_con_errores += 1
+                detalle.append({"fila": fila, "error": "Solo superadmin puede importar usuarios con rol 1 (administrador)"})
+                continue
             geo = _resolver_geografia(
                 db, idx_geo, _valor("departamento"), _valor("provincia"), _valor("municipio"),
             )

@@ -12,7 +12,7 @@ def module_permiso(modulo: str):
     ):
         method_map = {"GET": "READ", "POST": "CREATE", "PUT": "UPDATE", "DELETE": "DELETE"}
         accion = method_map.get(request.method, "READ")
-        if usuario["id_rol"] == 1:
+        if usuario["id_rol"] in (1, 2):
             return usuario
         if accion == "READ":
             return usuario
@@ -39,7 +39,7 @@ def permiso_required(modulo: str, accion: str):
         usuario: dict = Depends(get_current_user),
         db: Session = Depends(get_db),
     ):
-        if usuario["id_rol"] == 1:
+        if usuario["id_rol"] in (1, 2):
             return usuario
         if accion == "READ":
             return usuario

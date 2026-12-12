@@ -48,7 +48,9 @@
 - Historial de cortes publicados y control "cifras no disminuyen".
 - Auditoría de inconsistencias sobre datos nuevos (no solo legacy).
 
-## Regla legal (actualizada)
-- Por defecto, las APIs OND de afectación, situación nacional, atenciones y trazabilidad devuelven solo datos de EDAN aprobados por el motor (id_estado=3), incluyendo los 66 registros migrados de Excel (ya aprobados por migración).
-- Parámetro `incluir_historico=true` permite incluir huérfanas y pendientes para análisis histórico.
-- Auditoría, proyección y cortes mantienen histórico completo por diseño.
+## Regla legal (actualizada v2.88.0)
+- Por defecto, **todas** las APIs OND que derivan de EDAN, RIDA o repositorio devuelven solo datos de EDAN aprobados por el motor: `edan.edan.id_estado IN (3, 5)` (3 = Aprobado, 5 = Aprobado ajuste), incluyendo los registros migrados de Excel (ya aprobados por migración).
+- Parámetro `incluir_historico=true` permite incluir huérfanas, pendientes, observadas, rechazadas, sin EDAN y legacy para análisis histórico.
+- Aplica a afectación, situación nacional, atenciones, trazabilidad, proyección, auditoría, RIDA (apoyos, evidencias, offline, rehabilitación, operación, maquinaria), EDANs y declaratorias.
+- Excepción técnica: `GET /ond/rida/stock` y `GET /ond/cortes` aceptan `incluir_historico` por uniformidad del frontend, pero **no tienen vínculo EDAN**, por lo que el parámetro no altera sus resultados.
+- Declaratorias: por defecto solo las vinculadas a un EDAN 3/5 (`repositorio.documentos.id_edan`, directo o heredado de `id_evento_rida`); el catálogo `repositorio.tipo_documento` incluye `declaratoria_emergencia` y la vista `ond.v_declaratorias` expone `origen`, `codigo_edan`, `id_estado` y `estado_edan`.

@@ -39,7 +39,7 @@ def _agrupar_permisos(db: Session, id_rol: int) -> dict[str, list[str]]:
 
 
 def _get_permisos_response(id_rol: int, db: Session) -> dict | str:
-    if id_rol == 1:
+    if id_rol in (1, 2):
         return "full_access"
     return _agrupar_permisos(db, id_rol)
 

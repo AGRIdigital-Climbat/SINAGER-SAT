@@ -297,6 +297,11 @@ def _build_localidad(db: Session, id_localidad: int, solo_con_datos: bool = Fals
         "procedencia": "sistema",
         "origen_id": None,
         "id_importacion": None,
+        # Edición de fuerza mayor
+        "edicion_fuerza_mayor": False,
+        "id_usuario_editor_fuerza_mayor": None,
+        "fecha_edicion_fuerza_mayor": None,
+        "campos_editados_fuerza_mayor": None,
     }
     row = _row(db, "SELECT * FROM edan.edan_localidades WHERE id_edan_localidad = :id",
                {"id": id_localidad})
@@ -1380,12 +1385,16 @@ def delete_localidad(db: Session, id_localidad: int) -> bool:
     return True
 
 
-def update_localidad(db: Session, id_localidad: int, data: dict) -> dict | None:
-    parent = _row(db, "SELECT id_edan, id_edan_localidad_estado FROM edan.edan_localidades"
-                      " WHERE id_edan_localidad = :id",
+def update_localidad(db: Session, id_localidad: int, data: dict, _user: dict | None = None) -> dict | None:
+    parent = _row(db, "SELECT * FROM edan.edan_localidades WHERE id_edan_localidad = :id",
                   {"id": id_localidad})
     if not parent:
         return None
+    es_fuerza_mayor = (
+        bool(_user)
+        and _user.get("id_rol") == 1
+        and parent.get("id_usuario") != _user.get("id_usuario")
+    )
     nuevo_estado = data.get("id_edan_localidad_estado")
     obs = data.get("observacion_estado")
     obs = obs.strip() if obs and obs.strip() else None
@@ -1398,59 +1407,116 @@ def update_localidad(db: Session, id_localidad: int, data: dict) -> dict | None:
             raise HTTPException(status_code=422,
                                 detail="Para rechazar debe enviar la observacion_estado (motivo del rechazo)")
     _inherit_localidad_header(db, data, parent["id_edan"])
-    db.execute(text("""
+
+    # Construir valores a actualizar y detectar cambios para fuerza mayor
+    campos_editable = {
+        "id_tipo_localidad": _resolve_tipo_localidad(db, data),
+        "id_edan_localidad_estado": data.get("id_edan_localidad_estado"),
+        "observacion_estado": obs,
+        "localidad": data.get("localidad", ""),
+        "grup_poblacion": data.get("imp_poblacion", False),
+        "grup_salud": data.get("imp_salud", False),
+        "grup_infraestructura": data.get("imp_infraestructura", False),
+        "grup_servicios": data.get("imp_servicios", False),
+        "grup_educacion": data.get("imp_educacion", False),
+        "grup_vivienda": data.get("imp_vivienda", False),
+        "grup_agropecuario": data.get("imp_agropecuario", False),
+        "grup_proteccion": data.get("imp_proteccion", False),
+        "grup_necesidades": data.get("imp_necesidades", False),
+        "id_tipo_evento": data.get("id_tipo_evento"),
+        "id_departamento": data.get("id_departamento"),
+        "id_provincia": data.get("id_provincia"),
+        "id_municipio": data.get("id_municipio"),
+        "fecha_llenado": data.get("fecha_llenado") or None,
+        "fecha_evento": data.get("fecha_evento") or None,
+        "hora_evento": data.get("hora_evento") or None,
+        "total_poblacion_afectada": data.get("total_poblacion_afectada") or 0,
+        "total_familias_afectadas": data.get("total_familias_afectadas") or 0,
+        "total_familias_damnificadas": data.get("total_familias_damnificadas") or 0,
+    }
+
+    # Detectar campos que realmente cambian (solo para fuerza mayor)
+    campos_editados = []
+    valores_anteriores = {}
+    valores_nuevos = {}
+    if es_fuerza_mayor:
+        for campo, valor_nuevo in campos_editable.items():
+            valor_antes = parent.get(campo)
+            if valor_antes != valor_nuevo:
+                campos_editados.append(campo)
+                valores_anteriores[campo] = valor_antes
+                valores_nuevos[campo] = valor_nuevo
+
+    # Ejecutar UPDATE
+    set_clauses = []
+    params = {"id": id_localidad}
+    for campo, valor in campos_editable.items():
+        set_clauses.append(f"{campo} = :{campo}")
+        params[campo] = valor
+    set_clauses.append("fecha_modificacion = NOW()")
+
+    if es_fuerza_mayor and campos_editados:
+        set_clauses.append("edicion_fuerza_mayor = TRUE")
+        set_clauses.append("id_usuario_editor_fuerza_mayor = :usuario_editor")
+        set_clauses.append("fecha_edicion_fuerza_mayor = NOW()")
+        set_clauses.append("campos_editados_fuerza_mayor = :campos_editados")
+        params["usuario_editor"] = _user["id_usuario"]
+        params["campos_editados"] = ",".join(campos_editados)
+
+    db.execute(text(f"""
         UPDATE edan.edan_localidades SET
-                id_tipo_localidad = :id_tipo_localidad,
-                id_edan_localidad_estado = :id_edan_localidad_estado,
-                observacion_estado = COALESCE(:observacion_estado, observacion_estado),
-                localidad = :localidad,
-                grup_poblacion = :imp_poblacion, grup_salud = :imp_salud,
-                grup_infraestructura = :imp_infraestructura, grup_servicios = :imp_servicios,
-                grup_educacion = :imp_educacion, grup_vivienda = :imp_vivienda,
-                grup_agropecuario = :imp_agropecuario, grup_proteccion = :imp_proteccion,
-                grup_necesidades = :imp_necesidades,
-                id_tipo_evento = :id_tipo_evento,
-                id_departamento = :id_departamento, id_provincia = :id_provincia,
-                id_municipio = :id_municipio,
-                fecha_llenado = :fecha_llenado, fecha_evento = :fecha_evento,
-                hora_evento = :hora_evento,
-                total_poblacion_afectada = :total_poblacion_afectada,
-                total_familias_afectadas = :total_familias_afectadas,
-                total_familias_damnificadas = :total_familias_damnificadas,
-                fecha_modificacion = NOW()
-            WHERE id_edan_localidad = :id
+            {", ".join(set_clauses)}
+        WHERE id_edan_localidad = :id
+    """), params)
+
+    if es_fuerza_mayor and campos_editados:
+        # Tabla de auditoría de fuerza mayor
+        db.execute(text("""
+            INSERT INTO edan.edan_localidades_edicion_fuerza_mayor
+                (id_edan_localidad, id_usuario_editor, fecha_edicion, campos_editados,
+                 valores_anteriores, valores_nuevos)
+            VALUES (:id, :usuario, NOW(), :campos, :antes, :despues)
         """), {
             "id": id_localidad,
-            "id_tipo_localidad": _resolve_tipo_localidad(db, data),
-            "id_edan_localidad_estado": data.get("id_edan_localidad_estado"),
-            "observacion_estado": obs,
-            "localidad": data.get("localidad", ""),
-            "imp_poblacion": data.get("imp_poblacion", False),
-            "imp_salud": data.get("imp_salud", False),
-            "imp_infraestructura": data.get("imp_infraestructura", False),
-            "imp_servicios": data.get("imp_servicios", False),
-            "imp_educacion": data.get("imp_educacion", False),
-            "imp_vivienda": data.get("imp_vivienda", False),
-            "imp_agropecuario": data.get("imp_agropecuario", False),
-            "imp_proteccion": data.get("imp_proteccion", False),
-            "imp_necesidades": data.get("imp_necesidades", False),
-            "id_tipo_evento": data.get("id_tipo_evento"),
-            "id_departamento": data.get("id_departamento"),
-            "id_provincia": data.get("id_provincia"),
-            "id_municipio": data.get("id_municipio"),
-            "fecha_llenado": data.get("fecha_llenado") or None,
-            "fecha_evento": data.get("fecha_evento") or None,
-            "hora_evento": data.get("hora_evento") or None,
-            "total_poblacion_afectada": data.get("total_poblacion_afectada") or 0,
-            "total_familias_afectadas": data.get("total_familias_afectadas") or 0,
-            "total_familias_damnificadas": data.get("total_familias_damnificadas") or 0,
-    })
+            "usuario": _user["id_usuario"],
+            "campos": ",".join(campos_editados),
+            "antes": json.dumps(valores_anteriores, default=str),
+            "despues": json.dumps(valores_nuevos, default=str),
+        })
+
     _delete_localidad_sections(db, id_localidad)
     _insert_sections_only(db, id_localidad, data)
     if parent["id_edan"] is not None:
         _bump_edan_fecha(db, parent["id_edan"])
+        _recalcular_totales_edan(db, parent["id_edan"])
     db.commit()
     return _build_localidad(db, id_localidad)
+
+
+def _recalcular_totales_edan(db: Session, id_edan: int) -> None:
+    """Recalcula los totales del EDAN cabecera sumando sus localidades."""
+    totales = _row(db, """
+        SELECT
+            COALESCE(SUM(total_poblacion_afectada), 0) AS total_poblacion_afectada,
+            COALESCE(SUM(total_familias_afectadas), 0) AS total_familias_afectadas,
+            COALESCE(SUM(total_familias_damnificadas), 0) AS total_familias_damnificadas
+        FROM edan.edan_localidades
+        WHERE id_edan = :id
+    """, {"id": id_edan})
+    if totales:
+        db.execute(text("""
+            UPDATE edan.edan SET
+                total_poblacion_afectada = :total_poblacion_afectada,
+                total_familias_afectadas = :total_familias_afectadas,
+                total_familias_damnificadas = :total_familias_damnificadas,
+                fecha_modificacion = NOW()
+            WHERE id_edan = :id
+        """), {
+            "id": id_edan,
+            "total_poblacion_afectada": totales["total_poblacion_afectada"],
+            "total_familias_afectadas": totales["total_familias_afectadas"],
+            "total_familias_damnificadas": totales["total_familias_damnificadas"],
+        })
 
 
 def _insert_sections_only(db: Session, lid: int, loc: dict):
@@ -3012,6 +3078,13 @@ def consolidar(db: Session, id_municipio: int, id_tipo_evento: int,
     params["mun"] = id_municipio
     params["ev"] = id_tipo_evento
 
+    rol_usuario = _row(db, "SELECT id_rol FROM usuarios.usuario WHERE id_usuario = :u", {"u": id_usuario})
+    es_rol1 = bool(rol_usuario) and rol_usuario.get("id_rol") == 1
+    if es_rol1:
+        owned = _rows(db, f"SELECT id_edan_localidad FROM edan.edan_localidades WHERE id_edan_localidad IN ({ph}) AND id_usuario = :u", {**params, "u": id_usuario})
+        if len(owned) != len(ids):
+            raise HTTPException(status_code=403, detail="Solo puede consolidar localidades propias")
+
     ok = _rows(db, f"""
         SELECT id_edan_localidad FROM edan.edan_localidades
         WHERE id_edan_localidad IN ({ph})
@@ -3323,6 +3396,9 @@ def _filters(f: dict, alias: str = "e") -> tuple[list[str], dict]:
     if f.get("id_estado") is not None:
         conds.append(f"{a}.id_estado = :id_estado")
         params["id_estado"] = f["id_estado"]
+    if f.get("id_estados"):
+        conds.append(f"{a}.id_estado = ANY(:id_estados)")
+        params["id_estados"] = list(f["id_estados"])
     if f.get("estado"):
         conds.append(f"""{a}.id_estado IN (
             SELECT id_estado FROM edan.estado_edan WHERE LOWER(nombre) = LOWER(:estado)
@@ -3423,7 +3499,7 @@ def _filters(f: dict, alias: str = "e") -> tuple[list[str], dict]:
 ROLES_NACIONAL = (1, 2, 3, 4)
 ROLES_DEPARTAMENTAL = (5, 9)
 ROLES_MUNICIPAL = (8,)
-ROLES_PROPIOS = (6, 7)
+ROLES_PROPIOS = (1, 6, 7)
 
 
 def aplica_scope_geografico(user: dict) -> bool:

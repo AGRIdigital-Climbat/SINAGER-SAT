@@ -389,7 +389,7 @@ _CLAVES_DESCARTADAS = {"fotografia"}
 # ===========================================================================
 # Alcance (acceso por rol — espejo de las APIs v2 viejas)
 # ===========================================================================
-ROLES_LOCALES = (6, 7)
+ROLES_LOCALES = (1, 6, 7)
 
 
 def _norm_tipo(tipo: str) -> str:

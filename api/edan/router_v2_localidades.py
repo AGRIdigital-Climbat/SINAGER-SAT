@@ -20,7 +20,7 @@ TAG_SERVICIOS_CON_FOTO = "EDAN_LOCALIDADES > Servicios Basicos (con foto)"
 TAG_UNIDADES_CON_FOTO = "EDAN_LOCALIDADES > Unidades Educativas (con foto)"
 TAG_INFRA_PROD_CON_FOTO = "EDAN_LOCALIDADES > Infra Productiva (con foto)"
 
-ROLES_LOCALES = (6, 7)
+ROLES_LOCALES = (1, 6, 7)
 
 
 async def _upload_to_localidad(file: UploadFile, db: Session, id_localidad: str, _user: dict) -> str:
@@ -270,8 +270,8 @@ async def crear_danos_agricultura_con_foto(
     file: UploadFile | None = File(None, description="Imagen JPG/PNG, max 5MB (opcional)"),
     tipo_cultivo: str = Form(""),
     id_cultivo: int | None = Form(None),
-    hectareas_afectadas: int = Form(0),
-    hectareas_perdidas: int = Form(0),
+    hectareas_afectadas: float = Form(0.0),
+    hectareas_perdidas: float = Form(0.0),
     necesidades_inmediatas: str = Form(""),
     observaciones: str = Form(""),
     coordenada_lat: float | None = Form(None),

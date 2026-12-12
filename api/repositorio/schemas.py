@@ -55,7 +55,9 @@ class DocumentoCreate(BaseModel):
     id_departamento: int
     id_provincia: int
     id_municipio: int
-    fecha_documento: date
+    fecha_publicacion: date
+    fecha_documento: Optional[date] = Field(
+        None, description="(Legacy) fecha del documento. Usar fecha_publicacion.")
     nombre_documento: str = Field(..., max_length=255)
     observaciones: Optional[str] = None
 
@@ -90,7 +92,9 @@ class DocumentoResponse(BaseModel):
     id_municipio: Optional[int] = None
     id_departamento: Optional[int] = None
     id_provincia: Optional[int] = None
-    fecha_documento: Optional[date] = None
+    fecha_documento: Optional[date] = Field(
+        None, description="(Legacy) fecha del documento. Usar fecha_publicacion.")
+    fecha_publicacion: Optional[date] = None
     nombre_documento: Optional[str] = None
     fecha_subida: datetime
     activo: bool
@@ -148,7 +152,9 @@ class DocumentoGrupoResponse(BaseModel):
     id_provincia: Optional[int] = None
     id_municipio: Optional[int] = None
     total_documentos: int
-    fecha_documento_max: Optional[date] = None
+    fecha_documento_max: Optional[date] = Field(
+        None, description="(Legacy) fecha máxima de documento del grupo. Usar fecha_publicacion_max.")
+    fecha_publicacion_max: Optional[date] = None
     fecha_subida_max: Optional[datetime] = None
     documentos_compartidos: int = Field(
         0, description="Docs del grupo cuyo hash exacto aparece en OTRO grupo "
