@@ -1,0 +1,244 @@
+# Resumen de cambios — SINAGERSAT BaseData (v2.92)
+
+**Rama:** `feature/todos-cambios-v292-20261212`  
+**Commit:** `576c901`  
+**Fecha:** 2026-12-12  
+**Repositorio:** https://github.com/AGRIdigital-Climbat/SINAGER-SAT
+
+Este documento resume **todos los cambios** realizados en este hilo para su replicación en el servidor gemelo y su publicación en la web.
+
+---
+
+## 1. Módulo EDAN — Localidades y daños agrícolas
+
+### 1.1 Rol 1 (superadmin) en localidades EDAN
+
+El rol 1 (`superadmin`) ahora tiene los mismos permisos de creación y edición de localidades que el rol 6 (UGR municipio), con restricción de propiedad:
+
+| Acción | Rol 1 | Rol 6 | Rol 7 |
+|---|---|---|---|
+| Crear localidad | ✅ Sí (cualquier localidad) | ✅ Sí | ✅ Sí |
+| Editar localidad | ✅ Solo la propia | ✅ Solo la propia | ✅ Solo la propia |
+| Eliminar localidad | ✅ Solo la propia | ✅ Solo la propia | ✅ Sí |
+| Consolidar localidades | ✅ Solo las propias | ✅ Cualquier aprobada | ❌ No |
+| `consolidar_auto` | ❌ No | ✅ Sí | ❌ No |
+
+**Archivos modificados:**
+- `api/edan/router.py` — `ROLES_LOCALES = (1, 6, 7)`, `ROLES_EDAN_CREA = (1, 6)`
+- `api/edan/router_v2.py` — `ROLES_LOCALES = (1, 6, 7)`
+- `api/edan/router_v2_localidades.py` — `ROLES_LOCALES = (1, 6, 7)`
+- `api/edan/router_v2_edan.py` — `ROLES_LOCALES = (1, 6, 7)`
+- `api/edan/service.py` — `ROLES_PROPIOS = (1, 6, 7)`, lógica de propiedad en `consolidar()`
+- `api/edan/service_v2_nuevas.py` — `ROLES_LOCALES = (1, 6, 7)`
+
+**Handoff:** `cambios_replicacion/EDAN_localidad_rol1_crear_editar_consolidar_v291.md`
+
+---
+
+### 1.2 Daños agrícolas con hectáreas decimales
+
+Las columnas `hectareas_afectadas` y `hectareas_perdidas` de `edan.edan_localidades_danos_agricultura` pasaron de `integer` a `numeric(10,1)` (1 decimal).
+
+**Archivos modificados:**
+- `api/edan/schemas.py` — `DanoAgricultura.hectareas_afectadas/perdidas` → `float`
+- `api/edan/router.py` — Form fields `float = Form(0.0)`
+- `api/edan/router_v2_localidades.py` — Form fields `float = Form(0.0)`
+
+**Migración:** `database/migrations/v2.89.0_edan_danos_agricultura_decimales.sql` (idempotente)
+
+**Handoff:** `cambios_replicacion/EDAN_danos_agricultura_decimales_v289.md`
+
+---
+
+### 1.3 Edición de fuerza mayor en localidades EDAN (rol 1)
+
+El rol 1 puede editar **cualquier** localidad EDAN (no solo la propia) por "fuerza mayor". Queda registrado:
+
+| Campo en `edan.edan_localidades` | Tipo | Significado |
+|---|---|---|
+| `edicion_fuerza_mayor` | boolean | Flag: ¿hubo edición de fuerza mayor? |
+| `id_usuario_editor_fuerza_mayor` | integer | FK a `usuarios.usuario` (quien editó) |
+| `fecha_edicion_fuerza_mayor` | timestamp | Cuándo ocurrió |
+| `campos_editados_fuerza_mayor` | text | Lista de campos cambiados (ej. `"total_poblacion_afectada,total_familias_damnificadas"`) |
+
+**Tabla de auditoría nueva:** `edan.edan_localidades_edicion_fuerza_mayor` con `valores_anteriores` y `valores_nuevos` (jsonb).
+
+**Recálculo automático:** Si la localidad está consolidada, los totales del EDAN padre (`total_poblacion_afectada`, `total_familias_afectadas`, `total_familias_damnificadas`) se recalculan sumando sus localidades.
+
+**Archivos modificados:**
+- `api/edan/schemas.py` — campos de fuerza mayor en la respuesta
+- `api/edan/service.py` — lógica de fuerza mayor + `_recalcular_totales_edan()`
+- `api/edan/router.py` — pasa `_user` a `update_localidad()`
+
+**Migración:** `database/migrations/v2.90.0_edan_localidad_edicion_fuerza_mayor.sql` (idempotente)
+
+**Handoff:** `cambios_replicacion/EDAN_localidad_fuerza_mayor_v292.md`
+
+---
+
+## 2. Módulo Usuarios — Rol admin (2) igual que superadmin (1)
+
+El rol 2 (`admin`) ahora tiene **bypass total de permisos** como el rol 1, salvo una excepción de seguridad:
+
+| Escenario | Rol 1 (superadmin) | Rol 2 (admin) |
+|---|---|---|
+| Acceso a cualquier módulo | ✅ Total | ✅ Total (bypass) |
+| Respuesta de permisos | `"full_access"` | `"full_access"` |
+| Crear usuario con `id_rol=1` | ✅ Sí | ❌ No (403) |
+| Promover a usuario a `id_rol=1` | ✅ Sí | ❌ No (403) |
+| Importar usuarios con `id_rol=1` | ✅ Sí | ❌ No (fila rechazada) |
+
+**Archivos modificados:**
+- `api/auth/permisos.py` — `module_permiso` y `permiso_required` aceptan `(1, 2)`
+- `api/auth/service.py` — `_get_permisos_response` retorna `"full_access"` para rol 2
+- `api/usuarios/router.py` — `_tiene_permiso_sistema` acepta `(1, 2)`; validación de crear admin solo superadmin en `crear_usuario`, `importar_usuarios`, `administrar_cuenta`
+- `api/usuarios/service.py` — `importar_usuarios_excel` rechaza filas con `id_rol=1` si el importador no es rol 1
+
+**Handoff:** `cambios_replicacion/USUARIOS_rol_admin_igualdad_superadmin_v290.md`
+
+---
+
+## 3. Módulo Repositorio — Fecha de subida y fecha de publicación
+
+La API de repositorio ahora diferencia claramente:
+
+| Campo | Origen | Descripción |
+|---|---|---|
+| `fecha_subida` | Servidor (`DEFAULT now()`) | Fecha/hora de carga al sistema, nunca aceptada del cliente |
+| `fecha_publicacion` | Cliente (YYYY-MM-DD) | Fecha de publicación del documento (mapeada a `fecha_documento` en BD) |
+
+**APIs afectadas:** `POST /documentos`, `POST /edan/{id}/documentos`, `POST /rida/eventos/{id}/documentos`, `GET /documentos`, `GET /documentos/todo`, `GET /documentos/filtrar`, `GET /documentos/{id}`.
+
+**Filtros nuevos:** `fecha_publicacion_desde` / `fecha_publicacion_hasta`.
+
+**OND declaratorias:** `/api/v2/ond/declaratorias` ahora devuelve `fecha_publicacion` (mapeado desde `fecha_promulgacion`).
+
+**Archivos modificados:**
+- `api/repositorio/schemas.py` — `DocumentoCreate`, `DocumentoResponse`, `DocumentoGrupoResponse`
+- `api/repositorio/service.py` — alias `fecha_documento AS fecha_publicacion`, filtros `fecha_publicacion_desde/hasta`
+- `api/repositorio/router.py` — 3 endpoints de subida aceptan `fecha_publicacion` (preferido) + `fecha_documento` (legacy)
+- `api/ond/service.py` — respuesta `declaratorias` incluye `fecha_publicacion`
+
+**Sin migración** (usa columna existente `fecha_documento`).
+
+**Handoff:** `cambios_replicacion/REPOSITORIO_fechas_publicacion_subida.md`
+
+---
+
+## 4. Módulo OND — Declaratorias y criterio aprobado 3/5
+
+### 4.1 Catálogo "Declaratoria de emergencia"
+
+Nuevo tipo de documento en `repositorio.tipo_documento`:
+- `codigo`: `declaratoria_emergencia`
+- `nombre`: `Declaratoria de emergencia`
+- `orden`: 9
+- `activo`: true
+
+También se incluye en la vista `ond.v_declaratorias` junto a `declaratoria_desastre` (ya existente, id 18) y `ley_municipal` (id 4).
+
+### 4.2 Criterio aprobado = id_estado IN (3, 5)
+
+En toda la API OND, el criterio por defecto para considerar un EDAN "aprobado" es `id_estado IN (3, 5)`. Se reutiliza el parámetro `incluir_historico`:
+- `false` = solo aprobados (3, 5)
+- `true` = histórico completo
+
+Aplica a: declaratorias, proyección de riesgo, auditoría, cortes, stock, operación, y todos los reportes RIDA a través de trazabilidad a EDAN.
+
+**Archivos modificados:**
+- `api/ond/service.py` — `_apply_legal`, `_rida_where`, `_decl_where`, reportes
+- `api/ond/router.py` — `/edanes` y `/edanes/detallado` usan `id_estados=[3,5]`
+
+**Migración:** `database/migrations/v2.88.0_ond_declaratoria_emergencia.sql` (idempotente, aplica catálogo + redefine vista `ond.v_declaratorias`)
+
+**Handoff:** `cambios_replicacion/OND_incluir_historico_declaratoria_v288.md`
+
+---
+
+## 5. Migraciones de base de datos
+
+| Versión | Archivo | Espejo | Idempotente | Descripción |
+|---|---|---|---|---|
+| v2.88.0 | `database/migrations/v2.88.0_ond_declaratoria_emergencia.sql` | ✅ | Sí | Catálogo declaratoria_emergencia + vista ond.v_declaratorias |
+| v2.89.0 | `database/migrations/v2.89.0_edan_danos_agricultura_decimales.sql` | ✅ | Sí | hectáreas integer → numeric(10,1) |
+| v2.90.0 | `database/migrations/v2.90.0_edan_localidad_edicion_fuerza_mayor.sql` | ✅ | Sí | 4 columnas fuerza mayor + tabla de auditoría |
+
+**Comando de aplicación:**
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.88.0_ond_declaratoria_emergencia.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.89.0_edan_danos_agricultura_decimales.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.90.0_edan_localidad_edicion_fuerza_mayor.sql
+```
+
+Todos los espejos están en `despliegue/migraciones/` y son textuales idénticos (`diff -q` OK).
+
+---
+
+## 6. Documentación y replicación (cambios_replicacion/)
+
+| Handoff | Contenido | Migración |
+|---|---|---|
+| `OND_incluir_historico_declaratoria_v288.md` | OND 3/5 + catálogo declaratoria | v2.88.0 |
+| `EDAN_danos_agricultura_decimales_v289.md` | Hectáreas decimales | v2.89.0 |
+| `USUARIOS_rol_admin_igualdad_superadmin_v290.md` | Rol admin = superadmin | Sin migración |
+| `EDAN_localidad_rol1_crear_editar_consolidar_v291.md` | Rol 1 localidades | Sin migración |
+| `EDAN_localidad_fuerza_mayor_v292.md` | Edición fuerza mayor + auditoría | v2.90.0 |
+| `REPOSITORIO_fechas_publicacion_subida.md` | Fecha subida/publicación | Sin migración |
+
+**Índice actualizado:** `cambios_replicacion/INSTRUCCIONES.md` con filas AS, AT, AU, AV, AW y AX, mapa de commits y estado de working tree.
+
+---
+
+## 7. Instrucciones de despliegue en servidor gemelo
+
+```bash
+# 0) Respaldo antes de tocar nada
+bash despliegue/scripts/generar_dump.sh
+
+# 1) Obtener el código
+git checkout feature/todos-cambios-v292-20261212
+git pull origin feature/todos-cambios-v292-20261212
+
+# 2) Instalar dependencias (si aplica)
+pip install -r requirements.txt
+
+# 3) Aplicar migraciones en orden exacto
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.88.0_ond_declaratoria_emergencia.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.89.0_edan_danos_agricultura_decimales.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.90.0_edan_localidad_edicion_fuerza_mayor.sql
+
+# 4) Reiniciar API
+sudo systemctl restart sinagersat-api
+sudo systemctl is-active sinagersat-api  # debe devolver active
+
+# 5) No hay precargas de modelos/datos adicionales
+```
+
+---
+
+## 8. Verificación rápida post-despliegue
+
+| Prueba | Comando/URL | Resultado esperado |
+|---|---|---|
+| API activa | `systemctl is-active sinagersat-api` | `active` |
+| OND declaratorias | `GET /api/v2/ond/declaratorias` | 200, incluye `fecha_publicacion` |
+| Repositorio tipos | `GET /api/v2/repositorio/tipos` | 200, incluye `declaratoria_emergencia` |
+| EDAN localidad rol 1 | `PUT /edan/{id}/localidades/{id}` con rol 1 | 200, edita cualquier localidad |
+| EDAN fuerza mayor | `PUT` localidad ajena con rol 1 | `edicion_fuerza_mayor: true` en respuesta |
+| EDAN hectáreas | `POST` daño agrícola con `1.5` ha | BD almacena `1.5`, no trunca a `1` |
+
+---
+
+## 9. Pendiente explícito
+
+Los cambios están en la rama `feature/todos-cambios-v292-20261212` y commit `576c901`, pero **no se ha hecho merge a `release/terminado`**. Para fusionar:
+
+```bash
+git checkout release/terminado
+git merge feature/todos-cambios-v292-20261212
+git push origin release/terminado
+```
+
+---
+
+*Documento generado automáticamente como resumen de todos los cambios del hilo para replicación en servidor gemelo y publicación web.*
