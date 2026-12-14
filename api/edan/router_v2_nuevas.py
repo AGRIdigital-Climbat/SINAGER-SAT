@@ -20,13 +20,14 @@ from sqlalchemy.orm import Session
 from ..auth.permisos import module_permiso
 from ..database import get_db
 from ..dependencies import get_current_user
-from ..response import SuccessResponse
+from ..response import DataItemResponse, DataListResponse, SuccessResponse
 from ..upload import _resolve_upload_path, save_upload_file
 from . import service as service_viejo
 from . import service_v2_edan_nuevas as svc_edan
 from . import service_v2_nuevas as svc
 from .schemas_v2_nuevas import (
-    ConsolidarNuevoIn, FormularioCompletoUpsert, FormularioUpsert,
+    ConsolidarNuevoIn, EdicionFuerzaMayorDetalleOut, EdicionFuerzaMayorOut,
+    FormularioCompletoUpsert, FormularioUpsert,
     SeccionUpsert, SyncAckRequest, SyncPushRequest, ViviendaUpsert,
 )
 from .utils import db_error, require_rol
@@ -39,6 +40,7 @@ TAG_VIV = "EDAN > APIs nuevas > Viviendas"
 TAG_FOTO = "EDAN > APIs nuevas > Fotografías"
 TAG_SYNC = "EDAN > APIs nuevas > Sync"
 TAG_EDAN = "EDAN > APIs nuevas > EDAN (cabecera)"
+TAG_AUD = "EDAN > Auditoría Fuerza Mayor"
 
 # Escritura solo roles locales (6/7), como require_rol(*ROLES_LOCALES) en la API vieja
 _SOLO_67 = [Depends(require_rol(*svc.ROLES_LOCALES))]
@@ -741,6 +743,78 @@ def listar_edans(
     data, total = svc_edan.listar_edans_nuevo(db, user, f, skip, limit, todos, modo=modo)
     return SuccessResponse(message="EDANs listados correctamente", data=data, total=total)
 
+
+# ===========================================================================
+# Auditoría de fuerza mayor — GET (v2.92)
+# ===========================================================================
+
+@router.get("/fuerza-mayor/ediciones",
+            tags=[TAG_BASE, TAG_AUD],
+            response_model=DataListResponse[EdicionFuerzaMayorOut],
+            summary="Listar ediciones de fuerza mayor (rol 1 sobre localidad ajena)",
+            description=(
+                "Devuelve el historial de ediciones de fuerza mayor de rol 1 sobre "
+                "localidades ajenas.\n\n"
+                "**Cálculo del diff**: `cambios_detallados` se genera al vuelo comparando "
+                "`valores_anteriores` vs `valores_nuevos`; los campos de sistema "
+                "(`uuid_registro`, `fecha_modificacion`, `version`, `id_edan_localidad`, …) "
+                "se excluyen automáticamente.\n\n"
+                "Sin filtro por jurisdicción: todos los roles con permiso EDAN ven el "
+                "historial completo."
+            ))
+def listar_fuerza_mayor(
+    limit: int = Query(100, ge=1, le=500, description="Máximo de ítems por página"),
+    skip: int = Query(0, ge=0, description="Ítems a omitir (offset)"),
+    todos: bool = Query(False, description="true = ignorar limit/skip y devolver todo"),
+    uuid_edan_localidad: UUID | None = Query(None, description="Filtrar por uuid de la localidad"),
+    id_edan_localidad: int | None = Query(None, ge=1, description="Filtrar por id de la localidad"),
+    id_usuario_editor: int | None = Query(None, ge=1, description="Filtrar por id del usuario editor (rol 1)"),
+    fecha_desde: str | None = Query(None, description="Desde (YYYY-MM-DD o ISO)"),
+    fecha_hasta: str | None = Query(None, description="Hasta (YYYY-MM-DD o ISO)"),
+    campo: str | None = Query(None, description="Contiene en campos_editados (ILIKE parcial)"),
+    db: Session = Depends(get_db),
+    _user=Depends(get_current_user),
+):
+    """**Orden**: más recientes primero (`fecha_edicion DESC`).
+
+    **Filtros combinables**: `uuid_edan_localidad`, `id_edan_localidad`,
+    `id_usuario_editor`, `fecha_desde`, `fecha_hasta`, `campo` (búsqueda parcial
+    en `campos_editados`).
+
+    **Paginación**: `limit` (1-500) + `skip` (offset) o `todos=true`."""
+    data, total = svc.listar_ediciones_fuerza_mayor(
+        db,
+        uuid_edan_localidad=uuid_edan_localidad,
+        id_edan_localidad=id_edan_localidad,
+        id_usuario_editor=id_usuario_editor,
+        fecha_desde=fecha_desde,
+        fecha_hasta=fecha_hasta,
+        campo=campo,
+        skip=skip, limit=limit, todos=todos,
+    )
+    return DataListResponse(message="Ediciones de fuerza mayor listadas correctamente",
+                            data=data, total=total)
+
+
+@router.get("/fuerza-mayor/ediciones/{id_edicion_fuerza_mayor}",
+            tags=[TAG_BASE, TAG_AUD],
+            response_model=DataItemResponse[EdicionFuerzaMayorDetalleOut],
+            summary="Detalle de una edición de fuerza mayor (incluye JSON crudo antes/después)")
+def obtener_fuerza_mayor(
+    id_edicion_fuerza_mayor: int,
+    db: Session = Depends(get_db),
+    _user=Depends(get_current_user),
+):
+    """Igual que el listado, además incluye `valores_anteriores` y
+    `valores_nuevos` con el JSON completo tal cual se guardó.
+    404 si el id no existe."""
+    data = svc.obtener_edicion_fuerza_mayor(db, id_edicion_fuerza_mayor)
+    return DataItemResponse(message="Edición obtenida correctamente", data=data)
+
+
+# ===========================================================================
+# GET /{ref} — catch-all: DEBE ir DESPUÉS de las rutas literales
+# ===========================================================================
 
 @router.get("/{ref}", tags=[TAG_BASE, TAG_EDAN],
             summary="Obtener EDAN completo por uuid_edan o id (detallado o compacto)")

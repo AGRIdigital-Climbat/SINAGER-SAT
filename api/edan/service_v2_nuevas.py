@@ -2317,3 +2317,219 @@ def sync_ack(db: Session, user: dict, id_dispositivo: UUID, watermark: datetime 
 
 # re-export para el router (scope geográfico del dominio existente)
 validar_scope_localidad = service_viejo.validar_scope_localidad
+
+
+# ===========================================================================
+# Auditoría de fuerza mayor — lectura (API v2.92)
+# ===========================================================================
+
+# Campos que NUNCA se reportan en cambios_detallados (ruido interno).
+_IGNORAR_DIFF = _SISTEMA | {
+    "edicion_fuerza_mayor",
+    "id_usuario_editor_fuerza_mayor",
+    "fecha_edicion_fuerza_mayor",
+    "campos_editados_fuerza_mayor",
+    "uuid_dano_vivienda",
+    "id_dano_vivienda",
+}
+
+
+def _fila_sinn_ignorar(fila: dict) -> dict:
+    return {k: v for k, v in fila.items() if k not in _IGNORAR_DIFF}
+
+
+def _diff_valores(antes: dict | None, despues: dict | None) -> list[dict]:
+    """Compara `valores_anteriores` / `valores_nuevos` JSONB ya guardados.
+
+    Genera rutas:
+      - `cabecera.<campo>` (o `cabecera.imp_<grupo>`, `cabecera.grup_<grupo>`)
+      - `<seccion>.<uuid_registro>.<campo>` para filas 1:N
+      - `<seccion>.<campo>` para secciones 1:1 (dict)
+    Ignora los campos internos de `_IGNORAR_DIFF`.
+    """
+    resultado: list[dict] = []
+
+    def _comparar_dict(ruta: str, a: dict, d: dict) -> None:
+        for k in sorted((set(a) | set(d)) - _IGNORAR_DIFF):
+            va, vd = a.get(k), d.get(k)
+            if not _cmp_iguales(va, vd):
+                resultado.append({"ruta": f"{ruta}.{k}", "tipo": "modificado",
+                                  "antes": va, "despues": vd})
+
+    a = antes or {}
+    d = despues or {}
+
+    # — cabecera —
+    cab_a = a.get("cabecera") or {}
+    cab_d = d.get("cabecera") or {}
+    _comparar_dict("cabecera", cab_a, cab_d)
+
+    # — secciones —
+    sec_a = a.get("secciones") or {}
+    sec_d = d.get("secciones") or {}
+
+    for nombre in sorted(set(sec_a) | set(sec_d)):
+        va, vd = sec_a.get(nombre), sec_d.get(nombre)
+
+        if va is None and vd is not None:
+            if isinstance(vd, list):
+                for fila in vd:
+                    uid = str(fila.get("uuid_registro", "?"))
+                    resultado.append({"ruta": f"{nombre}.{uid}", "tipo": "agregado",
+                                      "antes": None, "despues": _fila_sinn_ignorar(fila)})
+            elif isinstance(vd, dict):
+                resultado.append({"ruta": nombre, "tipo": "agregado",
+                                  "antes": None, "despues": _fila_sinn_ignorar(vd)})
+            continue
+
+        if va is not None and vd is None:
+            if isinstance(va, list):
+                for fila in va:
+                    uid = str(fila.get("uuid_registro", "?"))
+                    resultado.append({"ruta": f"{nombre}.{uid}", "tipo": "eliminado",
+                                      "antes": _fila_sinn_ignorar(fila), "despues": None})
+            elif isinstance(va, dict):
+                resultado.append({"ruta": nombre, "tipo": "eliminado",
+                                  "antes": _fila_sinn_ignorar(va), "despues": None})
+            continue
+
+        if isinstance(va, list) and isinstance(vd, list):
+            idx_a = {str(f.get("uuid_registro", "")): f for f in va}
+            idx_d = {str(f.get("uuid_registro", "")): f for f in vd}
+            for uid in sorted(set(idx_a) | set(idx_d)):
+                fa, fd = idx_a.get(uid), idx_d.get(uid)
+                if fa is None and fd is not None:
+                    resultado.append({"ruta": f"{nombre}.{uid}", "tipo": "agregado",
+                                      "antes": None, "despues": _fila_sinn_ignorar(fd)})
+                elif fa is not None and fd is None:
+                    resultado.append({"ruta": f"{nombre}.{uid}", "tipo": "eliminado",
+                                      "antes": _fila_sinn_ignorar(fa), "despues": None})
+                elif fa and fd:
+                    _comparar_dict(f"{nombre}.{uid}", fa, fd)
+        elif isinstance(va, dict) and isinstance(vd, dict):
+            _comparar_dict(nombre, va, vd)
+
+    return resultado
+
+
+def _row_a_item(row: dict, detalle: bool = False) -> dict:
+    """Convierte una fila SQL en el dict que expone la API."""
+    cambios = _diff_valores(row.get("valores_anteriores"), row.get("valores_nuevos"))
+    item: dict = {
+        "id_edicion_fuerza_mayor": row["id_edicion_fuerza_mayor"],
+        "id_edan_localidad":        row["id_edan_localidad"],
+        "uuid_edan_localidad":      row.get("uuid_edan_localidad"),
+        "localidad":                row.get("localidad"),
+        "id_municipio":             row.get("id_municipio"),
+        "municipio_nombre":         row.get("municipio_nombre"),
+        "id_departamento":          row.get("id_departamento"),
+        "departamento_nombre":      row.get("departamento_nombre"),
+        "fecha_edicion":            row["fecha_edicion"],
+        "campos_editados": [x for x in (row.get("campos_editados") or "").split(",") if x],
+        "cambios_detallados":       cambios,
+        "editor": {
+            "id_usuario":   row["id_usuario_editor"],
+            "usuario":      row.get("usuario_editor"),
+            "nombre":       row.get("nombre_editor"),
+            "id_rol":       row.get("id_rol_editor"),
+            "rol_nombre":   row.get("rol_editor"),
+        },
+    }
+    if detalle:
+        item["valores_anteriores"] = row.get("valores_anteriores")
+        item["valores_nuevos"]     = row.get("valores_nuevos")
+    return item
+
+
+_SEL_BASE = """
+    SELECT
+        a.id_edicion_fuerza_mayor,
+        a.id_edan_localidad,
+        a.id_usuario_editor,
+        a.fecha_edicion,
+        a.campos_editados,
+        a.valores_anteriores,
+        a.valores_nuevos,
+        l.uuid_edan_localidad,
+        l.localidad,
+        l.id_municipio,
+        l.id_departamento,
+        u.usuario      AS usuario_editor,
+        u.nombre       AS nombre_editor,
+        u.id_rol       AS id_rol_editor,
+        r.nombre       AS rol_editor,
+        m.nombre       AS municipio_nombre,
+        d.nombre       AS departamento_nombre
+    FROM edan.edan_localidades_edicion_fuerza_mayor a
+    JOIN edan.edan_localidades  l ON l.id_edan_localidad  = a.id_edan_localidad
+    JOIN usuarios.usuario        u ON u.id_usuario         = a.id_usuario_editor
+    LEFT JOIN usuarios.rol       r ON r.id_rol             = u.id_rol
+    LEFT JOIN shared.municipio   m ON m.id                 = l.id_municipio
+    LEFT JOIN shared.departamento d ON d.id                = l.id_departamento
+"""
+
+
+def listar_ediciones_fuerza_mayor(
+    db: Session,
+    uuid_edan_localidad: UUID | None = None,
+    id_edan_localidad: int | None = None,
+    id_usuario_editor: int | None = None,
+    fecha_desde: str | None = None,
+    fecha_hasta: str | None = None,
+    campo: str | None = None,
+    skip: int = 0,
+    limit: int = 100,
+    todos: bool = False,
+) -> tuple[list[dict], int]:
+    conds: list[str] = []
+    params: dict = {}
+
+    if uuid_edan_localidad is not None:
+        conds.append("l.uuid_edan_localidad = :uuid_loc")
+        params["uuid_loc"] = uuid_edan_localidad
+    if id_edan_localidad is not None:
+        conds.append("a.id_edan_localidad = :id_loc")
+        params["id_loc"] = id_edan_localidad
+    if id_usuario_editor is not None:
+        conds.append("a.id_usuario_editor = :id_editor")
+        params["id_editor"] = id_usuario_editor
+    if fecha_desde is not None:
+        conds.append("a.fecha_edicion >= :fd")
+        params["fd"] = fecha_desde
+    if fecha_hasta is not None:
+        conds.append("a.fecha_edicion <= :fh")
+        params["fh"] = fecha_hasta
+    if campo is not None:
+        conds.append("a.campos_editados ILIKE :campo_patron")
+        params["campo_patron"] = f"%{campo}%"
+
+    where = " AND ".join(conds) if conds else "TRUE"
+
+    total = db.execute(
+        text(f"SELECT COUNT(*) FROM edan.edan_localidades_edicion_fuerza_mayor a "
+             f"JOIN edan.edan_localidades l ON l.id_edan_localidad = a.id_edan_localidad "
+             f"WHERE {where}"),
+        params,
+    ).scalar()
+
+    page = "" if todos else " LIMIT :limit OFFSET :skip"
+    qparams = {**params, "limit": limit, "skip": skip} if not todos else params
+
+    rows = db.execute(
+        text(f"{_SEL_BASE} WHERE {where} "
+             f"ORDER BY a.fecha_edicion DESC, a.id_edicion_fuerza_mayor DESC{page}"),
+        qparams,
+    ).mappings().all()
+
+    return [_row_a_item(dict(r)) for r in rows], total
+
+
+def obtener_edicion_fuerza_mayor(db: Session, id_edicion: int) -> dict:
+    row = db.execute(
+        text(f"{_SEL_BASE} WHERE a.id_edicion_fuerza_mayor = :id"),
+        {"id": id_edicion},
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404,
+                            detail="Edición de fuerza mayor no encontrada")
+    return _row_a_item(dict(row), detalle=True)

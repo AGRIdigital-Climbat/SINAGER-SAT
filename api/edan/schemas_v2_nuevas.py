@@ -526,3 +526,44 @@ class SyncPullResponse(BaseModel):
     fotos: list[dict[str, Any]] = []
     tombstones: list[dict[str, Any]] = []
     totals: dict[str, int] = {}
+
+
+# ---------------------------------------------------------------------------
+# Auditoría de fuerza mayor (rol 1 sobre localidad ajena)
+# ---------------------------------------------------------------------------
+class CambioDetalladoOut(BaseModel):
+    """Un campo/ruta que cambió dentro de una edición de fuerza mayor."""
+    ruta: str = Field(..., description="Ruta del campo (cabecera.localidad, proteccion.<uuid>.observaciones, …)")
+    tipo: Literal["agregado", "eliminado", "modificado"] = "modificado"
+    antes: Any = None
+    despues: Any = None
+
+
+class EditorFuerzaMayorOut(BaseModel):
+    id_usuario: int
+    usuario: str | None = None
+    nombre: str | None = None
+    id_rol: int | None = None
+    rol_nombre: str | None = None
+
+
+class EdicionFuerzaMayorOut(BaseModel):
+    """Ítem de listado (sin JSON crudo para mantener el payload ligero)."""
+    id_edicion_fuerza_mayor: int
+    id_edan_localidad: int
+    uuid_edan_localidad: UUID | None = None
+    localidad: str | None = None
+    id_municipio: int | None = None
+    municipio_nombre: str | None = None
+    id_departamento: int | None = None
+    departamento_nombre: str | None = None
+    editor: EditorFuerzaMayorOut
+    fecha_edicion: datetime
+    campos_editados: list[str]
+    cambios_detallados: list[CambioDetalladoOut]
+
+
+class EdicionFuerzaMayorDetalleOut(EdicionFuerzaMayorOut):
+    """Detalle completo: incluye el JSON anterior/nuevo tal cual se guardó."""
+    valores_anteriores: dict[str, Any] | None = None
+    valores_nuevos: dict[str, Any] | None = None

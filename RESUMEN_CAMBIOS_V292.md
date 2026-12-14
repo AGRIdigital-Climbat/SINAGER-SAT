@@ -1,7 +1,7 @@
 # Resumen de cambios — SINAGERSAT BaseData (v2.92)
 
-**Rama:** `feature/todos-cambios-v292-20261212`  
-**Commit:** pendiente (working tree, sin commit final)  
+**Rama:** `feature/todos-cambios-v292-registrados-gemelo-20261214`  
+**Commits:** `8af7de6` (registro EDAN/RIDA/docs) · `81c826f` (docs INSTRUCCIONES) · `c3a7e5c` (rol 1 aprueba/rechaza solo propias v2) · AZ API auditoría FM (pendiente commit)  
 **Fecha:** 2026-12-14  
 **Repositorio:** https://github.com/AGRIdigital-Climbat/SINAGER-SAT
 
@@ -92,6 +92,30 @@ El rol 1 puede editar **cualquier** localidad EDAN (no solo la propia) por "fuer
 **Espejo:** `despliegue/migraciones/v2.90.0_edan_localidad_edicion_fuerza_mayor.sql`
 
 **Handoff:** `cambios_replicacion/EDAN_localidad_fuerza_mayor_v292.md` y `cambios_replicacion/EDAN_rol1_edita_completo_v292.md`
+
+---
+
+### 1.4 API de auditoría de fuerza mayor (solo lectura)
+
+Nuevos endpoints GET para consultar **exactamente qué cambió** el rol 1 al editar por fuerza mayor, leyendo la tabla `edan.edan_localidades_edicion_fuerza_mayor` (v2.90.0):
+
+| Endpoint | Descripción |
+|---|---|
+| `GET /api/v2/edan/fuerza-mayor/ediciones` | Listado con `limit` (1-500) / `skip` / `todos=true` + filtros `uuid_edan_localidad`, `id_edan_localidad`, `id_usuario_editor`, `fecha_desde`, `fecha_hasta`, `campo` (ILIKE). Orden: más recientes primero. |
+| `GET /api/v2/edan/fuerza-mayor/ediciones/{id_edicion_fuerza_mayor}` | Detalle: agrega `valores_anteriores` y `valores_nuevos` (JSON crudo). 404 si no existe. |
+
+Cada ítem incluye `cambios_detallados[]`: `{ruta, tipo (modificado/agregado/eliminado), antes, despues}` calculado **al vuelo** comparando los JSONB, ignorando campos de sistema (`uuid_registro`, `fecha_modificacion`, `pendiente_actualizacion`, ids internos, etc.).
+
+**Acceso:** cualquier usuario autenticado con permiso EDAN; **sin filtro por jurisdicción** (decisión del usuario). No se requiere rol específico.
+
+**Sin migración.** No se toca `PUT /formularios/completo` (la escritura y su auditoría quedan igual).
+
+**Archivos modificados:**
+- `api/edan/schemas_v2_nuevas.py` — `CambioDetalladoOut`, `EditorFuerzaMayorOut`, `EdicionFuerzaMayorOut`, `EdicionFuerzaMayorDetalleOut`
+- `api/edan/service_v2_nuevas.py` — `_IGNORAR_DIFF`, `_diff_valores`, `_row_a_item`, `_SEL_BASE`, `listar_ediciones_fuerza_mayor`, `obtener_edicion_fuerza_mayor`
+- `api/edan/router_v2_nuevas.py` — `TAG_AUD`, 2 GET `/edan/fuerza-mayor/ediciones*` (antes del catch-all `/{ref}`), imports `DataListResponse`/`DataItemResponse`
+
+**Handoff:** `cambios_replicacion/EDAN_auditoria_fuerza_mayor_api_v292.md`
 
 ---
 
@@ -242,8 +266,9 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.91.0_rida_cat_
 | `EDAN_rol1_edita_completo_v292.md` | Rol 1 edita cualquier localidad por `/formularios/completo` (no borra, audita) | v2.90.0 |
 | `REPOSITORIO_fechas_publicacion_subida.md` | Fecha subida/publicación | Sin migración |
 | `RIDA_cat_tipo_documento_identidad_v291.md` | Catálogo tipo documento identidad + FK integrante | v2.91.0 |
+| `EDAN_auditoria_fuerza_mayor_api_v292.md` | API GET auditoría fuerza mayor (diff al vuelo) | Sin migración |
 
-**Índice actualizado:** `cambios_replicacion/INSTRUCCIONES.md` con filas AS, AT, AU, AV, AW, AX, AY.
+**Índice actualizado:** `cambios_replicacion/INSTRUCCIONES.md` con filas AS, AT, AU, AV, AW, AX, AY y AZ.
 
 ---
 
@@ -254,8 +279,8 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.91.0_rida_cat_
 bash despliegue/scripts/generar_dump.sh
 
 # 1) Obtener el código
-git checkout feature/todos-cambios-v292-20261212
-git pull origin feature/todos-cambios-v292-20261212
+git checkout feature/todos-cambios-v292-registrados-gemelo-20261214
+git pull origin feature/todos-cambios-v292-registrados-gemelo-20261214
 
 # 2) Instalar dependencias (si aplica)
 pip install -r requirements.txt
@@ -289,16 +314,18 @@ sudo systemctl is-active sinagersat-api  # debe devolver active
 | EDAN hectáreas | `POST` daño agrícola con `1.5` ha | BD almacena `1.5`, no trunca a `1` |
 | RIDA catálogo doc | `GET /api/v2/rida/empadronamiento/cat-tipo-documento-identidad` | 200, CARNET y CERTIFICADO |
 | RIDA integrante FK | `POST` integrante con `id_tipo_documento_identidad=1` | 201, `tipo_documento=CARNET` |
+| Auditoría FM listado | `GET /api/v2/edan/fuerza-mayor/ediciones?limit=2` con JWT EDAN | 200, `total` = ediciones FM, `cambios_detallados` con antes/después |
+| Auditoría FM detalle | `GET /api/v2/edan/fuerza-mayor/ediciones/{id}` | 200 con `valores_anteriores`/`valores_nuevos`; id inexistente → 404; sin token → 401 |
 
 ---
 
 ## 10. Pendiente explícito
 
-Los cambios están en la rama `feature/todos-cambios-v292-20261212` y **no se ha hecho merge a `release/terminado`**. Para fusionar:
+Los cambios están en la rama `feature/todos-cambios-v292-registrados-gemelo-20261214` y **no se ha hecho merge a `release/terminado`**. Para fusionar:
 
 ```bash
 git checkout release/terminado
-git merge feature/todos-cambios-v292-20261212
+git merge feature/todos-cambios-v292-registrados-gemelo-20261214
 git push origin release/terminado
 ```
 
