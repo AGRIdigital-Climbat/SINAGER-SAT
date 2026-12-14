@@ -1046,7 +1046,7 @@ Solo las localidades en estado **3** entran a consolidación. El cambio se hace 
 
 1. `POST /repositorio/edan/{id_edan}/documentos` → `save_documento_pdf` valida MIME/extensión/50 MB, calcula **SHA-256**, escribe en `uploads/edan/documentos/{id_edan}/` y crea la fila en `repositorio.documentos` con geografía y usuario.
 2. `PUT /documentos/{id}` actualiza metadata; `DELETE` = soft delete (`activo=false`); `DELETE .../hard` = borra archivo + fila.
-3. **Firma digital (AGETIC):** `POST /firma-digital/validar-pdf|validar-pdf-url|documento/{id}/validar` consulta `https://validar.firmadigital.bo/backend` y guarda `tiene_firma_digital`, `resultado_firma` (jsonb) y `fecha_validacion_firma`.
+3. **Firma digital (AGETIC):** `POST /api/v2/firma-digital/validar-pdf|validar-pdf-url|documento/{id}/validar` consulta `https://validar.firmadigital.bo/backend` (usa `AGETIC_PROXY_URL` si la API sale por proxy) y guarda `tiene_firma_digital`, `resultado_firma` (jsonb) y `fecha_validacion_firma`. Las lecturas de documentos exponen además `cantidad_firmas`, `firma_validada`, `firma_valida_real` y `firma_estado` derivados de `resultado_firma`.
 4. El borrado del EDAN está bloqueado si el repositorio tiene documentos (ver §11.3).
 
 ### 11.8 Auditoría

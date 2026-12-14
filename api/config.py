@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     )
     AGETIC_TIMEOUT: int = int(os.getenv("AGETIC_TIMEOUT", "60"))
     AGETIC_MAX_SIZE_MB: int = int(os.getenv("AGETIC_MAX_SIZE_MB", "20"))
+    # Proxy opcional para el servidor donde corre la API (systemd no siempre
+    # hereda los proxies del shell). Ej.: http://10.10.0.11:3128
+    AGETIC_PROXY_URL: str = os.getenv("AGETIC_PROXY_URL", "")
 
     class Config:
         env_file = ".env"

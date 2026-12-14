@@ -105,7 +105,9 @@ curl -X POST "$API/api/v2/repositorio/documentos" \
     "observaciones": "Respaldo municipal, texto libre",
     "tiene_firma_digital": false,
     "cantidad_firmas": 0,
-    "firma_validada": false
+    "firma_validada": false,
+    "firma_valida_real": false,
+    "firma_estado": "sin_firma"
   }
 }
 ```
@@ -257,8 +259,10 @@ Ejemplo de respuesta (`modo=plano`; ver arriba el ejemplo de `modo=agrupado`):
       "id_usuario_subio": 29,
       "tiene_firma_digital": false,
       "cantidad_firmas": 0,
-      "firma_validada": false
-    }
+      "firma_validada": false,
+        "firma_valida_real": false,
+        "firma_estado": "sin_firma"
+      }
   ],
   "total": 134
 }
@@ -314,6 +318,7 @@ RIDA (aunque hereden el `id_edan`); en `DOC_PRECEDENTE` cada grupo es un
 | `GET` | `/api/v2/repositorio/documentos/codigo/{codigo_documento}` | **Todos los documentos de un expediente** (DOC_PRECEDENTE). El código se normaliza (admite minúsculas); `limit`/`skip`/`todos`; solo activos. |
 | `GET` | `/api/v2/repositorio/rida/eventos/{id_evento_rida}/documentos` | Documentos de un evento RIDA. |
 | `GET` | `/api/v2/repositorio/documentos/{id_documento}` | Metadata de un documento. |
+| `POST` | `/api/v2/repositorio/documentos/{id_documento}/validar` | Revalida la firma AGETIC del PDF guardado y persiste `tiene_firma_digital`, `resultado_firma`, `fecha_validacion_firma`; devuelve `firma_valida_real` y `firma_estado`. |
 | `GET` | `/api/v2/repositorio/documentos/{id_documento}/descargar` | Descarga el PDF (`application/pdf`). |
 | `PUT` | `/api/v2/repositorio/documentos/{id_documento}` | Actualiza `observaciones` (texto libre) y/o `activo`. |
 | `DELETE` | `/api/v2/repositorio/documentos/{id_documento}` | Soft delete (`activo=false`). |

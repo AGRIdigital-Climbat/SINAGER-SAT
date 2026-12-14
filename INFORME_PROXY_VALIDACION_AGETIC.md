@@ -35,7 +35,7 @@ Agregar un endpoint proxy en el servidor de producción (`api.climbat.net`) que 
 ```
 sat.climbat.net (navegador)
        │
-       ▼ POST /api/v1/firma-digital/validar-pdf
+       ▼ POST /api/v2/firma-digital/validar-pdf
 api.climbat.net (nuestro servidor)
        │
        ▼ POST https://validar.firmadigital.bo/backend/validador/pdf
@@ -202,7 +202,7 @@ El proxy normaliza el nativo de AGETIC al formato `SuccessResponse.data` v2:
 ### 5.1. Endpoint Propuesto
 
 ```
-POST https://api.climbat.net/api/v1/firma-digital/validar-pdf
+POST https://api.climbat.net/api/v2/firma-digital/validar-pdf
 ```
 
 ### 5.2. Código de Ejemplo (Node.js/Express)
@@ -215,7 +215,7 @@ const fetch = require('node-fetch'); // o usar fetch nativo de Node 18+
 
 const AGETIC_BASE_URL = 'https://validar.firmadigital.bo/backend';
 
-// POST /api/v1/firma-digital/validar-pdf
+// POST /api/v2/firma-digital/validar-pdf
 router.post('/validar-pdf', async (req, res) => {
   try {
     const { pdfFirmadoBase64, contrasenia } = req.body;
@@ -259,7 +259,7 @@ router.post('/validar-pdf', async (req, res) => {
   }
 });
 
-// POST /api/v1/firma-digital/validar-pdf-url
+// POST /api/v2/firma-digital/validar-pdf-url
 router.post('/validar-pdf-url', async (req, res) => {
   try {
     const { urlArchivoFirmado } = req.body;
@@ -304,7 +304,7 @@ module.exports = router;
 const firmaDigitalRoutes = require('./routes/firmaDigital');
 
 // Agregar antes de los middleware de error
-app.use('/api/v1/firma-digital', firmaDigitalRoutes);
+app.use('/api/v2/firma-digital', firmaDigitalRoutes);
 ```
 
 ### 5.4. Límite de Tamaño
@@ -588,7 +588,7 @@ curl -X POST https://validar.firmadigital.bo/backend/validador/pdf \
 ### Test 3: Proxy funcional
 
 ```bash
-curl -X POST https://api.climbat.net/api/v1/firma-digital/validar-pdf \
+curl -X POST https://api.climbat.net/api/v2/firma-digital/validar-pdf \
   -H "Content-Type: application/json" \
   -d '{"pdfFirmadoBase64": "JVBERi0xLjQKJeLjz9MKMyAwIG9iago8PC9UeXBlL1hPYmplY3Qv..."}' \
   | jq .
@@ -622,8 +622,9 @@ curl -X POST https://api.climbat.net/api/v1/firma-digital/validar-pdf \
 - Configuración en `.env`: `AGETIC_BASE_URL`, `AGETIC_TIMEOUT`, `AGETIC_MAX_SIZE_MB`.
 - Endpoints protegidos: `module_permiso("REPOSITORIO")` (POST→CREATE).
 - Respuesta usa el formato `SuccessResponse` v2: `{success, message, data}`; `data` incluye
-  `finalizado`, `tipoRespuesta`, `mensaje`, `firmas`, `cantidad_firmas`.
+  `finalizado`, `tipoRespuesta`, `mensaje`, `firmas`, `cantidad_firmas`, `firma_valida_real`, `firma_estado`.
 - Dependencia nueva: `httpx`.
+- El proxy usa `AGETIC_PROXY_URL` si está definido (necesario en servidores sin salida directa o con proxy corporativo).
 - El endpoint `documento/{id}/validar` rechaza documentos > 20 MB (límite de AGETIC) aunque el
   repositorio permite hasta 50 MB.
 - La subida de documentos (`POST /repositorio/edan/{id}/documentos`) **valida la firma

@@ -99,6 +99,12 @@ EMBEDDINGS_PROVIDER_NAME=local-multilingual
 EMBEDDINGS_METRICS_ENABLED=true
 EMBEDDINGS_METRICS_PROVIDER=local-multilingual
 
+# Firma digital AGETIC (proxy opcional si el servidor sale por proxy corporativo)
+AGETIC_BASE_URL=https://validar.firmadigital.bo/backend
+AGETIC_TIMEOUT=60
+AGETIC_MAX_SIZE_MB=20
+AGETIC_PROXY_URL=
+
 # Whisper (voz)
 WHISPER_MODEL=tiny
 ENVEOF
@@ -110,7 +116,7 @@ echo ""
 echo "  NOTA: para producción, edita .env y cambia:"
 echo "    - JWT_SECRET (ya es aleatorio si se generó nuevo)"
 echo "    - LLM_API_KEY (clave de Groq u otro proveedor)"
-echo "    - AGETIC_* si usas firma digital"
+echo "    - AGETIC_PROXY_URL si la API debe salir por proxy para validar firma digital"
 echo ""
 echo "================================================"
 echo -e "  ${VERDE}ENTORNO CONFIGURADO${SIN_COLOR}"

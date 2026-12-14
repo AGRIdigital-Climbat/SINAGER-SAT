@@ -83,6 +83,11 @@ class DocumentoResponse(BaseModel):
     # Derivados de resultado_firma: cuantas firmas tiene y si se pudo validar.
     cantidad_firmas: int = 0
     firma_validada: bool = False
+    firma_valida_real: bool = False
+    firma_estado: Optional[str] = Field(
+        None,
+        description="firma_valida | firma_invalida | sin_firma | error_validacion | sin_validacion",
+    )
     id_tipo_documento: int
     nombre_original: str
     path_archivo: str

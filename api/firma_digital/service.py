@@ -3,6 +3,7 @@ import binascii
 import logging
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import HTTPException
@@ -14,10 +15,17 @@ logger = logging.getLogger("firma_digital")
 
 # base64 puro estándar (sin data-URI ni saltos de línea estrictos)
 _BASE64_RE = re.compile(r"^[A-Za-z0-9+/]*={0,2}$")
+_DETALLE_VALIDACION_OK = {"", "exito", "exito.", "success", "true", "1"}
+_NO_REVOCADO = {"", "no revocado", "no revocado.", "certificado no revocado", "certificado no revocado."}
 
 
 def _max_bytes() -> int:
     return settings.AGETIC_MAX_SIZE_MB * 1024 * 1024
+
+
+def _agetic_client() -> httpx.AsyncClient:
+    proxy = settings.AGETIC_PROXY_URL or None
+    return httpx.AsyncClient(timeout=settings.AGETIC_TIMEOUT, proxy=proxy, follow_redirects=True)
 
 
 def _validar_base64(value: str) -> bytes:
@@ -36,6 +44,65 @@ def _validar_base64(value: str) -> bytes:
     return data
 
 
+def _bool_normalizado(valor) -> bool | None:
+    if valor is None:
+        return None
+    if isinstance(valor, bool):
+        return valor
+    if isinstance(valor, (int, float)):
+        return bool(valor)
+    if isinstance(valor, str):
+        s = valor.strip().lower()
+        if s in ("true", "t", "1", "si", "sí"):
+            return True
+        if s in ("false", "f", "0", "no"):
+            return False
+    return bool(valor)
+
+
+def _detalle_ok(valor) -> bool:
+    return str(valor or "").strip().lower() in _DETALLE_VALIDACION_OK
+
+
+def _firma_individual_valida(firma: dict) -> bool:
+    if not isinstance(firma, dict):
+        return False
+
+    detalle = firma.get("detalleValidacion") or {}
+    certificado = firma.get("certificado") or {}
+
+    if isinstance(detalle, dict) and detalle:
+        checks = (
+            detalle.get("documentoValidacion"),
+            detalle.get("cadenaConfianzaValidacion"),
+            detalle.get("periodoValidezValidacion"),
+            detalle.get("revocacionValidacion"),
+        )
+        return all(_detalle_ok(x) for x in checks)
+
+    for clave in ("noModificado", "cadenaConfianza", "firmadoDuranteVigencia", "firmadoAntesRevocacion"):
+        if _bool_normalizado(firma.get(clave)) is False:
+            return False
+
+    revocado = str(certificado.get("revocado") or "").strip().lower()
+    if revocado and revocado not in _NO_REVOCADO and "no revocado" not in revocado:
+        return False
+
+    return bool(_bool_normalizado(firma.get("noModificado"))
+                and _bool_normalizado(firma.get("cadenaConfianza"))
+                and _bool_normalizado(firma.get("firmadoDuranteVigencia")))
+
+
+def _estado_firma(finalizado: bool, firmas: list[dict]) -> str:
+    if not finalizado:
+        return "error_validacion"
+    if not firmas:
+        return "sin_firma"
+    if any(_firma_individual_valida(f) for f in firmas):
+        return "firma_valida"
+    return "firma_invalida"
+
+
 def _transformar(data: dict) -> dict:
     """Convierte la respuesta nativa de AGETIC al formato de SuccessResponse.data v2.
 
@@ -44,7 +111,8 @@ def _transformar(data: dict) -> dict:
     Formato anterior/Jacobitus:
       {finalizado: bool, mensaje, datos: {firmas: [...]}}
 
-    Output: {finalizado, tipoRespuesta, mensaje, codigoHash, firmas, cantidad_firmas}
+    Output: {finalizado, tipoRespuesta, mensaje, codigoHash, firmas, cantidad_firmas,
+             firma_valida_real, firma_estado}
     """
     objeto = data.get("objeto")
     if not isinstance(objeto, dict):
@@ -59,6 +127,7 @@ def _transformar(data: dict) -> dict:
     tipo_respuesta = data.get("tipoRespuesta") or ("Exito" if finalizado else "Error")
 
     firmas = objeto.get("firmas") or []
+    firma_estado = _estado_firma(finalizado, firmas)
     return {
         "finalizado": finalizado,
         "tipoRespuesta": tipo_respuesta,
@@ -66,6 +135,8 @@ def _transformar(data: dict) -> dict:
         "codigoHash": objeto.get("codigoHash"),
         "firmas": firmas,
         "cantidad_firmas": len(firmas),
+        "firma_valida_real": firma_estado == "firma_valida",
+        "firma_estado": firma_estado,
     }
 
 
@@ -79,7 +150,7 @@ async def validar_pdf(pdf_firmado_base64: str, contrasenia: str | None = None) -
 
     url = f"{settings.AGETIC_BASE_URL.rstrip('/')}/validador/pdf"
     try:
-        async with httpx.AsyncClient(timeout=settings.AGETIC_TIMEOUT) as client:
+        async with _agetic_client() as client:
             response = await client.post(url, json=body)
     except httpx.HTTPError as exc:
         logger.error(f"AGETIC no disponible: {exc}")
@@ -102,14 +173,31 @@ async def validar_pdf(pdf_firmado_base64: str, contrasenia: str | None = None) -
     return _transformar(data)
 
 
-async def validar_pdf_url(url_archivo_firmado: str) -> dict:
-    """Reenvía a AGETIC la validación de un PDF accesible por URL pública."""
-    if not url_archivo_firmado or not url_archivo_firmado.startswith(("http://", "https://")):
+def _validar_url_archivo(url_archivo_firmado: str) -> None:
+    if not url_archivo_firmado:
+        raise HTTPException(status_code=400, detail="Debe enviar una URL válida (http/https).")
+    try:
+        parsed = urlparse(url_archivo_firmado)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Debe enviar una URL válida (http/https).")
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.path:
         raise HTTPException(status_code=400, detail="Debe enviar una URL válida (http/https).")
 
+
+async def validar_pdf_url(url_archivo_firmado: str) -> dict:
+    """Reenvía a AGETIC la validación de un PDF accesible por URL pública."""
+    _validar_url_archivo(url_archivo_firmado)
+
     url = f"{settings.AGETIC_BASE_URL.rstrip('/')}/validador/pdf/url"
-    async with httpx.AsyncClient(timeout=settings.AGETIC_TIMEOUT) as client:
-        response = await client.post(url, json={"urlArchivoFirmado": url_archivo_firmado})
+    try:
+        async with _agetic_client() as client:
+            response = await client.post(url, json={"urlArchivoFirmado": url_archivo_firmado})
+    except httpx.HTTPError as exc:
+        logger.error(f"AGETIC no disponible: {exc}")
+        raise HTTPException(
+            status_code=502,
+            detail="El servicio de validación de AGETIC no está disponible. Intente más tarde.",
+        )
 
     if response.status_code >= 500:
         raise HTTPException(

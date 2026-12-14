@@ -165,7 +165,8 @@ PGPASSWORD=12345678 psql -U sinagersat -d db_sinagersat -h 127.0.0.1
    nano .env
    # - LLM_API_KEY: clave de Groq u otro proveedor (MotorIA)
    # - JWT_SECRET: ya es aleatorio si se generó nuevo
-   # - AGETIC_*: si usas firma digital
+    # - AGETIC_BASE_URL/AGETIC_TIMEOUT/AGETIC_MAX_SIZE_MB: firma digital
+    # - AGETIC_PROXY_URL: si la API debe salir por proxy corporativo hacia AGETIC
    ```
 
 2. **Reiniciar tras cambios:**

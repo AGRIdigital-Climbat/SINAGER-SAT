@@ -170,6 +170,30 @@ La API de repositorio ahora diferencia claramente:
 
 ---
 
+### 3.1 Firma digital AGETIC — proxy y campos de firma
+
+Se corrigió la validación de firma digital de AGETIC para entornos donde la API/systemd no tiene salida directa a `validar.firmadigital.bo` y necesita proxy corporativo.
+
+**Cambio de código:**
+- `api/config.py`: nueva variable `AGETIC_PROXY_URL`.
+- `api/firma_digital/service.py`: el cliente httpx de AGETIC usa `AGETIC_PROXY_URL` si está definido; `validar_pdf_url()` ahora captura errores de conexión y devuelve 502.
+- Se normaliza la respuesta AGETIC agregando `firma_valida_real` y `firma_estado` (`firma_valida`, `firma_invalida`, `sin_firma`, `error_validacion`, `sin_validacion`).
+- `api/repositorio/service.py` y schemas: las lecturas de documentos exponen `cantidad_firmas`, `firma_validada`, `firma_valida_real`, `firma_estado` y `fecha_validacion_firma`, incluyendo `GET /api/v2/repositorio/documentos/todo`.
+
+**Endpoints:**
+- `POST /api/v2/firma-digital/validar-pdf`
+- `POST /api/v2/firma-digital/validar-pdf-url`
+- `POST /api/v2/firma-digital/documento/{id_documento}/validar` (sin guardar)
+- `POST /api/v2/repositorio/documentos/{id_documento}/validar` (revalida y guarda resultado)
+
+**Sin migración nueva.** Reutiliza `repositorio.documentos.resultado_firma` creado por `v2.11.0_firma_digital.sql`.
+
+**Datos dev revalidados:** id_documento 18, 19, 398, 399, 400, 401, 402, 403 y 404. Resultado importante: `19` es firma válida (`firma_valida_real=true`); `18` tiene campos `/Sig` pero placeholder vacío, AGETIC reporta 0 firmas; otros PDFs probados no tienen firma válida.
+
+**Handoff:** `cambios_replicacion/REPOSITORIO_firma_digital_agetic_v292.md`
+
+---
+
 ## 4. Módulo OND — Declaratorias y criterio aprobado 3/5
 
 ### 4.1 Catálogo "Declaratoria de emergencia"
@@ -267,8 +291,9 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.91.0_rida_cat_
 | `REPOSITORIO_fechas_publicacion_subida.md` | Fecha subida/publicación | Sin migración |
 | `RIDA_cat_tipo_documento_identidad_v291.md` | Catálogo tipo documento identidad + FK integrante | v2.91.0 |
 | `EDAN_auditoria_fuerza_mayor_api_v292.md` | API GET auditoría fuerza mayor (diff al vuelo) | Sin migración |
+| `REPOSITORIO_firma_digital_agetic_v292.md` | Proxy AGETIC + campos normalizados de firma en repositorio | Sin migración nueva |
 
-**Índice actualizado:** `cambios_replicacion/INSTRUCCIONES.md` con filas AS, AT, AU, AV, AW, AX, AY y AZ.
+**Índice actualizado:** `cambios_replicacion/INSTRUCCIONES.md` con filas AS, AT, AU, AV, AW, AX, AY, AZ y BA.
 
 ---
 
@@ -282,20 +307,27 @@ bash despliegue/scripts/generar_dump.sh
 git checkout feature/todos-cambios-v292-registrados-gemelo-20261214
 git pull origin feature/todos-cambios-v292-registrados-gemelo-20261214
 
-# 2) Instalar dependencias (si aplica)
+# 2) Configurar AGETIC si la red exige proxy (firma digital)
+# En .env del gemelo:
+# AGETIC_BASE_URL=https://validar.firmadigital.bo/backend
+# AGETIC_TIMEOUT=60
+# AGETIC_MAX_SIZE_MB=20
+# AGETIC_PROXY_URL=http://HOST_PROXY:PUERTO
+
+# 3) Instalar dependencias (si aplica)
 pip install -r requirements.txt
 
-# 3) Aplicar migraciones en orden exacto
+# 4) Aplicar migraciones en orden exacto
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.88.0_ond_declaratoria_emergencia.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.89.0_edan_danos_agricultura_decimales.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.90.0_edan_localidad_edicion_fuerza_mayor.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/v2.91.0_rida_cat_tipo_documento_identidad.sql
 
-# 4) Reiniciar API
+# 5) Reiniciar API
 sudo systemctl restart sinagersat-api
 sudo systemctl is-active sinagersat-api  # debe devolver active
 
-# 5) No hay precargas de modelos/datos adicionales
+# 6) No hay precargas de modelos/datos adicionales
 ```
 
 ---
@@ -316,6 +348,9 @@ sudo systemctl is-active sinagersat-api  # debe devolver active
 | RIDA integrante FK | `POST` integrante con `id_tipo_documento_identidad=1` | 201, `tipo_documento=CARNET` |
 | Auditoría FM listado | `GET /api/v2/edan/fuerza-mayor/ediciones?limit=2` con JWT EDAN | 200, `total` = ediciones FM, `cambios_detallados` con antes/después |
 | Auditoría FM detalle | `GET /api/v2/edan/fuerza-mayor/ediciones/{id}` | 200 con `valores_anteriores`/`valores_nuevos`; id inexistente → 404; sin token → 401 |
+| Firma AGETIC proxy | `curl -I https://validar.firmadigital.bo/backend/configuraciones` desde contexto del servicio | 200 si hay salida directa/proxy configurado |
+| Firma AGETIC PDF firmado | `POST /api/v2/firma-digital/documento/{id_documento}/validar` | 200, `firma_valida_real=true`, `firma_estado=firma_valida` en PDF firmado válido |
+| Repositorio firma campos | `GET /api/v2/repositorio/documentos/todo?origen=EDAN&id_edan=79` | 200, documentos anidados incluyen `cantidad_firmas`, `firma_validada`, `firma_valida_real`, `firma_estado` |
 
 ---
 

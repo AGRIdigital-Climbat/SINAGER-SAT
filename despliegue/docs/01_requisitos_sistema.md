@@ -76,7 +76,7 @@ La API consume estos servicios externos; el servidor debe tener salida a interne
 | Groq LLM | `https://api.groq.com/openai/v1` | MotorIA chat (LLM_MODE=external) |
 | EarthSearch STAC | `https://earthsearch.dataspace.copernicus.eu` | NDVI Sentinel-2 (sin API key) |
 | Open-Meteo | `https://api.open-meteo.com` | Pronósticos digitales |
-| AGETIC (opcional) | `https://validar.firmadigital.bo/backend` | Firma digital |
+| AGETIC (opcional) | `https://validar.firmadigital.bo/backend` | Firma digital. Si la red corporativa exige proxy, definir `AGETIC_PROXY_URL=http://HOST:PORT` |
 
 ## Puerto de red
 

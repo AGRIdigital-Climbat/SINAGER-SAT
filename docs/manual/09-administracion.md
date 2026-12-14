@@ -118,7 +118,9 @@ Cómo se comportan:
 | `GET /api/v2/shared/departamentos` etc. | Catálogos geográficos (CRUD en v2 con solo token) |
 | `POST /api/v2/upload` | Subir imágenes |
 | `GET /api/v2/repositorio/documentos/filtrar` | Buscar documentos por metadata |
-| `POST /api/v2/firma-digital/validar-pdf` | Validar firma AGETIC de un PDF |
+| `POST /api/v2/firma-digital/validar-pdf` | Validar firma AGETIC de un PDF base64 (`AGETIC_PROXY_URL` si la API sale por proxy) |
+| `POST /api/v2/firma-digital/validar-pdf-url` | Validar un PDF firmado accesible por URL pública |
+| `POST /api/v2/firma-digital/documento/{id_documento}/validar` | Revalidar un PDF del repositorio sin guardar; expone `firma_valida_real` y `firma_estado` |
 
 ## 8. Advertencias
 

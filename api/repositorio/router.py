@@ -23,6 +23,22 @@ from .schemas import (
 )
 
 
+def _resultado_firma_error(mensaje: str, error: str | None = None) -> dict:
+    resultado = {
+        "finalizado": False,
+        "tipoRespuesta": "Error",
+        "mensaje": mensaje,
+        "codigoHash": None,
+        "firmas": [],
+        "cantidad_firmas": 0,
+        "firma_valida_real": False,
+        "firma_estado": "error_validacion",
+    }
+    if error:
+        resultado["error"] = error
+    return resultado
+
+
 def create_repositorio_router(require_module: bool = False) -> APIRouter:
     if require_module:
         router = APIRouter(
@@ -203,33 +219,19 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
                 resultado_firma = resultado
                 fecha_validacion_firma = datetime.now()
             except HTTPException as exc:
-                resultado_firma = {
-                    "finalizado": False,
-                    "tipoRespuesta": "Error",
-                    "mensaje": f"No se pudo validar la firma: {exc.detail}",
-                    "firmas": [],
-                    "cantidad_firmas": 0,
-                    "error": exc.detail,
-                }
+                resultado_firma = _resultado_firma_error(
+                    f"No se pudo validar la firma: {exc.detail}", str(exc.detail)
+                )
             except Exception as exc:
-                resultado_firma = {
-                    "finalizado": False,
-                    "tipoRespuesta": "Error",
-                    "mensaje": f"No se pudo validar la firma: {exc}",
-                    "firmas": [],
-                    "cantidad_firmas": 0,
-                    "error": str(exc),
-                }
+                resultado_firma = _resultado_firma_error(
+                    f"No se pudo validar la firma: {exc}", str(exc)
+                )
         else:
-            resultado_firma = {
-                "finalizado": False,
-                "tipoRespuesta": "Error",
-                "mensaje": (f"Documento excede el límite de "
-                            f"{settings.AGETIC_MAX_SIZE_MB} MB para validar firma digital."),
-                "firmas": [],
-                "cantidad_firmas": 0,
-                "error": "archivo_excede_limite_agetica",
-            }
+            resultado_firma = _resultado_firma_error(
+                (f"Documento excede el límite de "
+                 f"{settings.AGETIC_MAX_SIZE_MB} MB para validar firma digital."),
+                "archivo_excede_limite_agetica",
+            )
 
         id_doc = service.upload_documento(
             db=db,
@@ -407,6 +409,8 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         "**Firmas digitales** (derivadas de `resultado_firma`):\n"
         "- `cantidad_firmas`: cuántas firmas tiene el documento\n"
         "- `firma_validada`: `true` si AGETIC respondió, `false` si no se pudo validar\n"
+        "- `firma_valida_real`: `true` si al menos una firma pasó integridad, cadena de confianza, vigencia y revocación\n"
+        "- `firma_estado`: `firma_valida`, `firma_invalida`, `sin_firma`, `error_validacion` o `sin_validacion`\n"
         "- `tiene_firma_digital`: `cantidad_firmas > 0`\n\n"
     )
 
@@ -468,7 +472,8 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
                                         "activo": True,
                                         "observaciones": "Informe de validacion departamental",
                                         "tiene_firma_digital": False, "cantidad_firmas": 0,
-                                        "firma_validada": False,
+                                        "firma_validada": False, "firma_valida_real": False,
+                                        "firma_estado": "sin_firma",
                                         "tipo_codigo": "informe_legal",
                                         "tipo_nombre": "Informe Legal"}]},
                 },
@@ -796,6 +801,40 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         if not data:
             raise HTTPException(status_code=404, detail="Documento no encontrado")
         return SuccessResponse(message="Documento obtenido", data=dict(data))
+
+    @router.post("/documentos/{id_documento}/validar", tags=[TAG_DOCS],
+            summary="Revalidar firma AGETIC de un documento y guardar el resultado",
+            description="Lee el PDF del repositorio, lo valida contra AGETIC y actualiza "
+                        "`tiene_firma_digital`, `resultado_firma` y `fecha_validacion_firma`. "
+                        "Sirve para corregir documentos que quedaron marcados sin firma "
+                        "cuando AGETIC no estaba accesible desde la API.\n\n" + _CAMPOS_FIRMA)
+    async def revalidar_firma_documento(
+        id_documento: int,
+        db: Session = Depends(get_db),
+        _user=Depends(get_current_user),
+    ):
+        """Revalida una firma guardada y persiste el resultado."""
+        doc = service.get_documento(db, id_documento)
+        if not doc or not doc["activo"]:
+            raise HTTPException(status_code=404, detail="Documento no encontrado o inactivo")
+
+        try:
+            contenido = firma_service.leer_pdf_repositorio(doc["path_archivo"], doc.get("tamano_bytes"))
+            resultado = await firma_service.validar_pdf(base64.b64encode(contenido).decode("ascii"))
+            tiene_firma = bool(resultado.get("cantidad_firmas", 0) > 0)
+            fecha = datetime.now()
+        except HTTPException as exc:
+            resultado = _resultado_firma_error(f"No se pudo validar la firma: {exc.detail}", str(exc.detail))
+            tiene_firma = False
+            fecha = None
+        except Exception as exc:
+            resultado = _resultado_firma_error(f"No se pudo validar la firma: {exc}", str(exc))
+            tiene_firma = False
+            fecha = None
+
+        service.actualizar_resultado_firma(db, id_documento, tiene_firma, resultado, fecha)
+        data = service.get_documento(db, id_documento)
+        return SuccessResponse(message="Documento revalidado", data=dict(data))
 
     @router.get("/documentos/{id_documento}/descargar", tags=[TAG_DOCS],
             summary="Descargar el PDF físico",

@@ -40,9 +40,48 @@ _FIRMA_VALIDADA_SQL = (
     "CASE WHEN lower(d.resultado_firma->>'finalizado') IN ('true','t','1') "
     "THEN TRUE ELSE FALSE END AS firma_validada"
 )
+_FIRMAS_EXIBE_VALIDA_EXISTS = """
+EXISTS (
+    SELECT 1
+    FROM jsonb_array_elements(COALESCE(d.resultado_firma->'firmas', '[]'::jsonb)) AS f(item)
+    WHERE (
+        (
+            f.item ? 'detalleValidacion'
+            AND COALESCE(lower(f.item->'detalleValidacion'->>'documentoValidacion'), 'exito') = 'exito'
+            AND COALESCE(lower(f.item->'detalleValidacion'->>'cadenaConfianzaValidacion'), 'exito') = 'exito'
+            AND COALESCE(lower(f.item->'detalleValidacion'->>'periodoValidezValidacion'), 'exito') = 'exito'
+            AND COALESCE(lower(f.item->'detalleValidacion'->>'revocacionValidacion'), 'exito') = 'exito'
+        )
+        OR (
+            NOT (f.item ? 'detalleValidacion')
+            AND lower(COALESCE(f.item->>'noModificado', 'false')) IN ('true','t','1')
+            AND lower(COALESCE(f.item->>'cadenaConfianza', 'false')) IN ('true','t','1')
+            AND lower(COALESCE(f.item->>'firmadoDuranteVigencia', 'false')) IN ('true','t','1')
+            AND COALESCE(lower(f.item->'certificado'->>'revocado'), 'no revocado') IN ('', 'no revocado', 'certificado no revocado')
+        )
+    )
+)
+"""
+_FIRMA_VALIDA_REAL_SQL = f"""
+CASE WHEN lower(COALESCE(d.resultado_firma->>'firma_valida_real', 'false')) IN ('true','t','1')
+          OR {_FIRMAS_EXIBE_VALIDA_EXISTS}
+     THEN TRUE ELSE FALSE END AS firma_valida_real
+"""
+_FIRMA_ESTADO_SQL = f"""
+CASE
+    WHEN d.resultado_firma IS NULL THEN 'sin_validacion'
+    WHEN COALESCE(d.resultado_firma->>'firma_estado', '') <> '' THEN d.resultado_firma->>'firma_estado'
+    WHEN lower(COALESCE(d.resultado_firma->>'finalizado', 'false')) NOT IN ('true','t','1') THEN 'error_validacion'
+    WHEN COALESCE(CASE WHEN (d.resultado_firma->>'cantidad_firmas') ~ '^[0-9]+$'
+                       THEN (d.resultado_firma->>'cantidad_firmas')::int END, 0) = 0 THEN 'sin_firma'
+    WHEN {_FIRMAS_EXIBE_VALIDA_EXISTS} THEN 'firma_valida'
+    ELSE 'firma_invalida'
+END AS firma_estado
+"""
 
 _SELECT_DOCS = f"""
     SELECT d.*, d.fecha_documento AS fecha_publicacion, {_ORIGEN_SQL}, {_CANTIDAD_FIRMAS_SQL}, {_FIRMA_VALIDADA_SQL},
+           {_FIRMA_VALIDA_REAL_SQL}, {_FIRMA_ESTADO_SQL},
            t.codigo AS tipo_codigo, t.nombre AS tipo_nombre
     FROM repositorio.documentos d
     JOIN repositorio.tipo_documento t ON t.id_tipo_documento = d.id_tipo_documento
@@ -269,6 +308,30 @@ def upload_documento(
     }).scalar()
     db.commit()
     return result
+
+
+def actualizar_resultado_firma(
+    db: Session,
+    id_documento: int,
+    tiene_firma_digital: bool,
+    resultado_firma: dict | None,
+    fecha_validacion_firma: datetime_type | None = None,
+) -> bool:
+    """Actualiza los metadatos de firma digital de un documento existente."""
+    result = db.execute(text("""
+        UPDATE repositorio.documentos
+        SET tiene_firma_digital = :tiene_firma_digital,
+            resultado_firma = CAST(:resultado_firma AS jsonb),
+            fecha_validacion_firma = :fecha_validacion_firma
+        WHERE id_documento = :id
+    """), {
+        "id": id_documento,
+        "tiene_firma_digital": tiene_firma_digital,
+        "resultado_firma": json.dumps(resultado_firma) if resultado_firma else None,
+        "fecha_validacion_firma": fecha_validacion_firma,
+    })
+    db.commit()
+    return result.rowcount > 0
 
 
 def _aplicar_filtros_documentos(
@@ -853,7 +916,10 @@ def repositorio_todo(
                d.id_tipo_documento, t.codigo AS tipo_codigo, t.nombre AS tipo_nombre,
                d.nombre_documento, d.fecha_documento AS fecha_publicacion, d.fecha_subida,
                d.id_usuario_subio, d.tamano_bytes, d.hash_sha256,
-               d.tiene_firma_digital, d.activo,
+               d.tiene_firma_digital, d.fecha_validacion_firma,
+               {_CANTIDAD_FIRMAS_SQL}, {_FIRMA_VALIDADA_SQL},
+               {_FIRMA_VALIDA_REAL_SQL}, {_FIRMA_ESTADO_SQL},
+               d.activo,
                d.id_departamento, d.id_provincia, d.id_municipio,
                d.observaciones
         FROM repositorio.documentos d

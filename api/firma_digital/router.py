@@ -84,6 +84,10 @@ async def validar_documento_repositorio(
     # 'finalizado' (bool), asi que no hace falta defenderse con .get().
     cantidad_firmas = int(resultado["cantidad_firmas"])
     firma_validada = bool(resultado["finalizado"])
+    firma_valida_real = bool(resultado.get("firma_valida_real", False))
+    firma_estado = resultado.get("firma_estado") or ("firma_valida" if firma_valida_real else
+                                                     "sin_firma" if cantidad_firmas == 0 else
+                                                     "firma_invalida")
 
     return SuccessResponse(
         message=resultado["mensaje"] or "Validación completada.",
@@ -91,6 +95,8 @@ async def validar_documento_repositorio(
             "id_documento": id_documento,
             "cantidad_firmas": cantidad_firmas,
             "firma_validada": firma_validada,
+            "firma_valida_real": firma_valida_real,
+            "firma_estado": firma_estado,
             "tiene_firma_digital": cantidad_firmas > 0,
             "guardado_en_bd": False,
             "validacion": resultado,

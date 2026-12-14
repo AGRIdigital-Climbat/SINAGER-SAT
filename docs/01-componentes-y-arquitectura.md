@@ -47,7 +47,7 @@ SINAGERSAT es una **API REST (FastAPI) + PostgreSQL/PostGIS** que sostiene cuatr
 | **RIDA** | `api/rida/` | Empadronamiento, eventos, necesidades, solicitudes (workflow) |
 | SINB | `api/sinb/` | Indicadores bioculturales, pronósticos, recomendaciones, NDVI |
 | Repositorio | `api/repositorio/` | Documentos PDF: catálogo, subida, filtrado, descarga |
-| Firma digital | `api/firma_digital/` | Proxy servidor→servidor contra AGETIC (evita el bloqueo CORS de `validar.firmadigital.bo`) |
+| Firma digital | `api/firma_digital/` | Proxy servidor→servidor contra AGETIC (evita el bloqueo CORS de `validar.firmadigital.bo`); usa `AGETIC_PROXY_URL` si la API debe salir por proxy corporativo |
 | Uploads | `api/upload.py` | Subida de imágenes y helper `save_documento_pdf` |
 
 **Patrón por módulo:** `router.py` (endpoints) + `service.py` (SQL crudo) + `schemas.py` (Pydantic) + `__init__.py`.
