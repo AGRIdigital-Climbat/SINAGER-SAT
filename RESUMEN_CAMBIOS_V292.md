@@ -1,7 +1,7 @@
 # Resumen de cambios — SINAGERSAT BaseData (v2.92)
 
 **Rama:** `feature/todos-cambios-v292-registrados-gemelo-20261214`  
-**Commits:** `8af7de6` (registro EDAN/RIDA/docs) · `81c826f` (docs INSTRUCCIONES) · `c3a7e5c` (rol 1 aprueba/rechaza solo propias v2) · AZ API auditoría FM (pendiente commit)  
+**Commits:** `8af7de6` (registro EDAN/RIDA/docs) · `81c826f` (docs INSTRUCCIONES) · `c3a7e5c` (rol 1 aprueba/rechaza solo propias v2) · `8c33d21` (API auditoría FM GET)  
 **Fecha:** 2026-12-14  
 **Repositorio:** https://github.com/AGRIdigital-Climbat/SINAGER-SAT
 
