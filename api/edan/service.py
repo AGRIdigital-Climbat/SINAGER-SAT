@@ -2825,13 +2825,17 @@ def list_localidades_sync(db: Session, id_usuario: int | None = None, fecha_desd
 # ============================================================================
 
 def cambiar_estado_localidad(db: Session, id_localidad: int, id_estado: int,
-                             observacion_estado: str | None = None) -> dict | None:
+                             observacion_estado: str | None = None,
+                             _user: dict | None = None) -> dict | None:
     """Cambia el estado de una localidad (borrador/enviado/aprobado/rechazado/cerrado).
     Estados libres: la API no impone transiciones (el frontend las gestiona).
 
     `observacion_estado`: motivo del cambio. OBLIGATORIA si el destino es
     "Rechazado" (422 si falta o viene vacía). Si no se envía, se conserva la
-    observación anterior (COALESCE en el UPDATE)."""
+    observación anterior (COALESCE en el UPDATE).
+
+    Rol 1 (superadmin): solo puede cambiar estado de sus propias localidades
+    (id_usuario del token). Roles 6/7 sin restricción de propiedad."""
     st = _row(db, "SELECT id_edan_localidad_estado, nombre FROM edan.edan_localidades_estado"
                   " WHERE id_edan_localidad_estado = :id", {"id": id_estado})
     if not st:
@@ -2840,10 +2844,13 @@ def cambiar_estado_localidad(db: Session, id_localidad: int, id_estado: int,
     if str(st["nombre"]).lower().startswith("rechazado") and not obs:
         raise HTTPException(status_code=422,
                             detail="Para rechazar debe enviar la observacion_estado (motivo del rechazo)")
-    cur = _row(db, "SELECT id_edan FROM edan.edan_localidades WHERE id_edan_localidad = :id",
+    cur = _row(db, "SELECT id_edan, id_usuario FROM edan.edan_localidades WHERE id_edan_localidad = :id",
                {"id": id_localidad})
     if not cur:
         return None
+    if _user is not None and _user.get("id_rol") == 1 and cur.get("id_usuario") != _user.get("id_usuario"):
+        raise HTTPException(status_code=403,
+                            detail="Rol 1 solo puede aprobar/rechazar sus propias localidades")
     db.execute(text("""
         UPDATE edan.edan_localidades SET id_edan_localidad_estado = :est,
             observacion_estado = COALESCE(:obs, observacion_estado),
@@ -2857,7 +2864,8 @@ def cambiar_estado_localidad(db: Session, id_localidad: int, id_estado: int,
 
 
 def cambiar_estado_localidad_por_id_local(db: Session, id_local: str, id_estado: int,
-                                          observacion_estado: str | None = None) -> dict | None:
+                                          observacion_estado: str | None = None,
+                                          _user: dict | None = None) -> dict | None:
     """Cambia el estado de una localidad usando id_local (clave offline del móvil).
     Misma regla de `observacion_estado` que `cambiar_estado_localidad`."""
     st = _row(db, "SELECT id_edan_localidad_estado, nombre FROM edan.edan_localidades_estado"
@@ -2868,10 +2876,13 @@ def cambiar_estado_localidad_por_id_local(db: Session, id_local: str, id_estado:
     if str(st["nombre"]).lower().startswith("rechazado") and not obs:
         raise HTTPException(status_code=422,
                             detail="Para rechazar debe enviar la observacion_estado (motivo del rechazo)")
-    cur = _row(db, "SELECT id_edan_localidad, id_edan FROM edan.edan_localidades WHERE id_local = :id_local",
+    cur = _row(db, "SELECT id_edan_localidad, id_edan, id_usuario FROM edan.edan_localidades WHERE id_local = :id_local",
                {"id_local": id_local})
     if not cur:
         return None
+    if _user is not None and _user.get("id_rol") == 1 and cur.get("id_usuario") != _user.get("id_usuario"):
+        raise HTTPException(status_code=403,
+                            detail="Rol 1 solo puede aprobar/rechazar sus propias localidades")
     db.execute(text("""
         UPDATE edan.edan_localidades SET id_edan_localidad_estado = :est,
             observacion_estado = COALESCE(:obs, observacion_estado),

@@ -690,7 +690,7 @@ for _reg in SECCIONES_1TO1:
 # ----------------------------------------------------------------------------
 
 @router.put("/localidades/estado", tags=[TAG_EDAN_LOCALIDADES],
-            dependencies=[Depends(require_rol(*ROLES_LOCALES))],
+            dependencies=[Depends(require_rol(1, 6, 7))],
             summary="Cambiar estado de localidad (V2, por id_local)",
             description="Actualiza `id_edan_localidad_estado` de una localidad usando su `id_local` (UUID offline).\n\n"
                         "**Estados disponibles:**\n"
@@ -700,7 +700,7 @@ for _reg in SECCIONES_1TO1:
                         "- 4: Rechazado UGR\n"
                         "- 5: Aprobado Ajuste UGR\n"
                         "- 6: En revisión UGR\n\n"
-                        "**Roles permitidos:** 6 (UGR municipio), 7 (Responsable local).\n\n"
+                        "**Roles permitidos:** 1 (superadmin, solo sus propias localidades), 6 (UGR municipio), 7 (Responsable local).\n\n"
                         "Cuerpo adicional: `observacion_estado` (str|null) = motivo del cambio;\n"
                         "OBLIGATORIA si el destino es 'Rechazado UGR' (422 si falta); si no se\n"
                         "envía en otros cambios se conserva la anterior.")
@@ -708,7 +708,7 @@ def cambiar_estado_localidad(data: LocalidadEstadoUpdateV2, db: Session = Depend
                               _user=Depends(get_current_user)):
     try:
         result = service.cambiar_estado_localidad_por_id_local(db, data.id_local, data.id_edan_localidad_estado,
-                                                               data.observacion_estado)
+                                                               data.observacion_estado, _user=_user)
     except HTTPException:
         raise
     except Exception as e:
