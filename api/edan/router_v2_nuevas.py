@@ -42,6 +42,7 @@ TAG_EDAN = "EDAN > APIs nuevas > EDAN (cabecera)"
 
 # Escritura solo roles locales (6/7), como require_rol(*ROLES_LOCALES) en la API vieja
 _SOLO_67 = [Depends(require_rol(*svc.ROLES_LOCALES))]
+_ESCRITURA = [Depends(require_rol(*svc.ROLES_ESCRITURA))]
 
 
 # ===========================================================================
@@ -57,7 +58,7 @@ def crear_formulario(payload: FormularioUpsert, db: Session = Depends(get_db),
 
 # OJO: registrar ANTES de PUT /formularios/{uuid_ref}: si no, "completo" lo
 # captura la ruta parametrizada y exige coincidencia uuid de ruta/payload.
-@router.put("/formularios/completo", tags=[TAG_BASE, TAG_FORM], dependencies=_SOLO_67,
+@router.put("/formularios/completo", tags=[TAG_BASE, TAG_FORM], dependencies=_ESCRITURA,
             summary="Editar documento completo con detección de cambios (hubo_cambios; no-op = cero escrituras)")
 def actualizar_formulario_completo(payload: FormularioCompletoUpsert,
                                    db: Session = Depends(get_db), user=Depends(get_current_user)):
@@ -252,7 +253,7 @@ def obtener_formulario(
     return SuccessResponse(message="Formulario obtenido", data=data)
 
 
-@router.post("/formularios/completo", tags=[TAG_BASE, TAG_FORM], dependencies=_SOLO_67,
+@router.post("/formularios/completo", tags=[TAG_BASE, TAG_FORM], dependencies=_ESCRITURA,
              summary="Crear formulario completo (SOLO creación:409 si ya existe; editar = PUT /formularios/completo)")
 def crear_formulario_completo(payload: FormularioCompletoUpsert, db: Session = Depends(get_db),
                               user=Depends(get_current_user)):
@@ -310,7 +311,7 @@ def borrar_formulario(uuid_ref: str, db: Session = Depends(get_db),
              summary="Crear/actualizar fila de sección (upsert por uuid_registro)")
 def crear_seccion(uuid_loc: str, tipo: str, payload: SeccionUpsert,
                   db: Session = Depends(get_db), user=Depends(get_current_user)):
-    data = svc.upsert_seccion(db, user, uuid_loc, tipo, payload.model_dump(mode="json"))
+    data, _mut = svc.upsert_seccion(db, user, uuid_loc, tipo, payload.model_dump(mode="json"))
     return SuccessResponse(message=f"Sección {tipo} guardada", data=data)
 
 
@@ -320,8 +321,8 @@ def crear_seccion(uuid_loc: str, tipo: str, payload: SeccionUpsert,
 def actualizar_seccion(uuid_loc: str, tipo: str, uuid_fila: str,
                        payload: SeccionUpsert, db: Session = Depends(get_db),
                        user=Depends(get_current_user)):
-    data = svc.upsert_seccion(db, user, uuid_loc, tipo, payload.model_dump(mode="json"),
-                              uuid_fila=uuid_fila)
+    data, _mut = svc.upsert_seccion(db, user, uuid_loc, tipo, payload.model_dump(mode="json"),
+                                    uuid_fila=uuid_fila)
     return SuccessResponse(message=f"Sección {tipo} actualizada", data=data)
 
 
@@ -359,7 +360,7 @@ def borrar_seccion(uuid_loc: str, tipo: str, uuid_fila: str,
              summary="Crear/actualizar vivienda (upsert por uuid_vivienda)")
 def crear_vivienda(uuid_loc: str, uuid_dano: str, payload: ViviendaUpsert,
                    db: Session = Depends(get_db), user=Depends(get_current_user)):
-    data = svc.upsert_vivienda(db, user, uuid_dano, payload.model_dump(mode="json"))
+    data, _mut = svc.upsert_vivienda(db, user, uuid_dano, payload.model_dump(mode="json"))
     return SuccessResponse(message="Vivienda guardada", data=data)
 
 
@@ -371,7 +372,7 @@ def actualizar_vivienda(uuid_loc: str, uuid_dano: str, uuid_v: str,
                         user=Depends(get_current_user)):
     if str(payload.uuid_registro) != uuid_v:
         raise HTTPException(status_code=400, detail="El uuid de la ruta y el del payload no coinciden")
-    data = svc.upsert_vivienda(db, user, uuid_dano, payload.model_dump(mode="json"))
+    data, _mut = svc.upsert_vivienda(db, user, uuid_dano, payload.model_dump(mode="json"))
     return SuccessResponse(message="Vivienda actualizada", data=data)
 
 
@@ -403,7 +404,7 @@ def borrar_vivienda(uuid_loc: str, uuid_dano: str, uuid_v: str,
 # ===========================================================================
 # Fotografías
 # ===========================================================================
-@router.post("/fotografias", tags=[TAG_BASE, TAG_FOTO], dependencies=_SOLO_67,
+@router.post("/fotografias", tags=[TAG_BASE, TAG_FOTO], dependencies=_ESCRITURA,
              summary="Subir foto (multipart): uuid_fotografia + tipo_entidad + uuid_registro + archivo")
 async def subir_foto(
     uuid_fotografia: UUID = Form(..., description="Identidad permanente (cliente); reintento = mismo uuid"),

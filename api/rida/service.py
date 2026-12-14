@@ -650,6 +650,8 @@ def eliminar_familia(db: Session, id_familia: int) -> bool:
 SQL_INTEGRANTE = """
 SELECT i.id_integrante, i.uuid_integrante, i.id_familia, i.id_integrante_off, i.sexo,
        i.fecha_nacimiento, i.numero_documento, i.tipo_documento,
+       i.id_tipo_documento_identidad,
+       COALESCE(tdi.nombre, i.tipo_documento) AS tipo_documento_nombre,
        i.id_parentesco, i.es_jefe, i.gestante_semanas, i.lactante_meses,
        i.id_discapacidad, i.id_enfermedad, i.telefono, i.nombre, i.apellido,
        i.fecha_creacion, i.fecha_modificacion,
@@ -659,6 +661,8 @@ SELECT i.id_integrante, i.uuid_integrante, i.id_familia, i.id_integrante_off, i.
        e.nombre AS enfermedad_nombre
 FROM rida.integrante i
 LEFT JOIN rida.familia fa ON fa.id_familia = i.id_familia
+LEFT JOIN rida.cat_tipo_documento_identidad tdi
+       ON tdi.id_tipo_documento_identidad = i.id_tipo_documento_identidad
 LEFT JOIN rida.cat_parentesco p ON p.id_parentesco = i.id_parentesco
 LEFT JOIN rida.cat_tipo_discapacidad d ON d.id_discapacidad = i.id_discapacidad
 LEFT JOIN rida.cat_enfermedad_cronica e ON e.id_enfermedad = i.id_enfermedad
@@ -689,6 +693,48 @@ def list_integrantes_paginado(db: Session, id_familia: int,
 def get_integrante(db: Session, id_integrante: int) -> dict | None:
     row = _row(db, SQL_INTEGRANTE + " WHERE i.id_integrante = :id", {"id": id_integrante})
     return dict(row) if row else None
+
+
+def _resolver_tipo_documento_identidad(db: Session, data: dict, *, defecto: bool = False) -> None:
+    """Sincroniza `id_tipo_documento_identidad` (catálogo) con el texto
+    `tipo_documento`. Reglas:
+      - Si llega el id, manda: fija el código del catálogo.
+      - Si solo llega el texto, resuelve el id (acepta alias heredado 'CI').
+      - Si `defecto=True` y no llega ninguno, asigna CARNET.
+    Lanza 400 si el id/código no existe o está inactivo.
+    """
+    id_tipo = data.get("id_tipo_documento_identidad")
+    codigo = (data.get("tipo_documento") or "").strip().upper()
+    if codigo == "CI":
+        codigo = "CARNET"
+
+    if id_tipo is not None:
+        row = _row(db, "SELECT id_tipo_documento_identidad, codigo "
+                       "FROM rida.cat_tipo_documento_identidad "
+                       "WHERE id_tipo_documento_identidad = :id AND activo = TRUE",
+                   {"id": id_tipo})
+        if not row:
+            raise HTTPException(status_code=400,
+                                detail="Tipo de documento de identidad no válido")
+        data["id_tipo_documento_identidad"] = row["id_tipo_documento_identidad"]
+        data["tipo_documento"] = row["codigo"]
+    elif codigo:
+        row = _row(db, "SELECT id_tipo_documento_identidad, codigo "
+                       "FROM rida.cat_tipo_documento_identidad "
+                       "WHERE upper(codigo) = :codigo AND activo = TRUE",
+                   {"codigo": codigo})
+        if not row:
+            raise HTTPException(status_code=400,
+                                detail="Tipo de documento de identidad no válido")
+        data["id_tipo_documento_identidad"] = row["id_tipo_documento_identidad"]
+        data["tipo_documento"] = row["codigo"]
+    elif defecto:
+        row = _row(db, "SELECT id_tipo_documento_identidad, codigo "
+                       "FROM rida.cat_tipo_documento_identidad "
+                       "WHERE codigo = 'CARNET' AND activo = TRUE", {})
+        data["tipo_documento"] = "CARNET"
+        if row:
+            data["id_tipo_documento_identidad"] = row["id_tipo_documento_identidad"]
 
 
 def _validar_integrante(db: Session, data: dict, id_integrante: int | None = None) -> None:
@@ -757,13 +803,8 @@ def crear_integrante(db: Session, data: dict) -> dict:
         raise HTTPException(status_code=422, detail="id_familia es obligatorio")
     if not _row(db, "SELECT 1 FROM rida.familia WHERE id_familia = :id", {"id": data["id_familia"]}):
         raise HTTPException(status_code=400, detail="La familia no existe")
+    _resolver_tipo_documento_identidad(db, data, defecto=True)
     _validar_integrante(db, data, id_integrante=None)
-
-    # Normalizar tipo_documento
-    if data.get("tipo_documento"):
-        data["tipo_documento"] = data["tipo_documento"].upper()
-    else:
-        data["tipo_documento"] = "CARNET"
 
     # Mapear numero_ci antiguo a numero_documento si existe
     if data.get("numero_ci") and not data.get("numero_documento"):
@@ -785,7 +826,8 @@ def crear_integrante(db: Session, data: dict) -> dict:
         return actualizar_integrante(db, existing["id_integrante"], data)
 
     cols = ["id_familia", "uuid_integrante", "id_integrante_off", "sexo", "fecha_nacimiento", "numero_documento",
-            "tipo_documento", "id_parentesco", "es_jefe", "gestante_semanas", "lactante_meses",
+            "tipo_documento", "id_tipo_documento_identidad", "id_parentesco", "es_jefe",
+            "gestante_semanas", "lactante_meses",
             "id_discapacidad", "id_enfermedad", "telefono", "nombre", "apellido"]
     present = [k for k in cols if data.get(k) is not None and data.get(k) != ""]
     if not present:
@@ -811,20 +853,17 @@ def actualizar_integrante(db: Session, id_integrante: int, data: dict) -> dict |
                {"id": id_integrante})
     if not row:
         return None
+    _resolver_tipo_documento_identidad(db, data, defecto=False)
     _validar_integrante(db, data, id_integrante=id_integrante)
     data.setdefault("id_familia", row["id_familia"])
-    
-    # Normalizar tipo_documento si se actualiza
-    if data.get("tipo_documento"):
-        data["tipo_documento"] = data["tipo_documento"].upper()
-    
+
     # Mapear numero_ci antiguo a numero_documento
     if data.get("numero_ci") and not data.get("numero_documento"):
         data["numero_documento"] = data["numero_ci"]
 
     cols = ["id_integrante_off", "sexo", "fecha_nacimiento", "numero_documento", "tipo_documento",
-            "id_parentesco", "es_jefe", "gestante_semanas", "lactante_meses", "id_discapacidad",
-            "id_enfermedad", "telefono", "nombre", "apellido"]
+            "id_tipo_documento_identidad", "id_parentesco", "es_jefe", "gestante_semanas",
+            "lactante_meses", "id_discapacidad", "id_enfermedad", "telefono", "nombre", "apellido"]
     fields = [k for k in cols if data.get(k) is not None]
     if not fields:
         return get_integrante(db, id_integrante)
@@ -1000,6 +1039,13 @@ def catalogo_parentescos(db: Session):
 def catalogo_discapacidades(db: Session):
     rows = _rows(db, "SELECT id_discapacidad, codigo, nombre, requiere_movilidad, activo "
                      "FROM rida.cat_tipo_discapacidad WHERE activo = TRUE ORDER BY id_discapacidad", {})
+    return [dict(r) for r in rows]
+
+
+def catalogo_tipos_documento_identidad(db: Session):
+    rows = _rows(db, "SELECT id_tipo_documento_identidad, codigo, nombre, orden, activo "
+                     "FROM rida.cat_tipo_documento_identidad WHERE activo = TRUE "
+                     "ORDER BY orden NULLS LAST, id_tipo_documento_identidad", {})
     return [dict(r) for r in rows]
 
 
@@ -1788,6 +1834,8 @@ def get_evento_reporte(db: Session, identificador, user: dict | None = None) -> 
 # como desempate (estable si hay homonimos).
 _SQL_INTEGRANTES_POR_EVENTO = """
 SELECT i.id_integrante, i.id_familia, i.numero_documento, i.tipo_documento,
+       i.id_tipo_documento_identidad,
+       COALESCE(tdi.nombre, i.tipo_documento) AS tipo_documento_nombre,
        i.nombre, i.apellido, i.sexo, i.fecha_nacimiento, i.es_jefe,
        i.id_parentesco, p.nombre AS parentesco_nombre,
        i.id_discapacidad, d.nombre AS discapacidad_nombre,
@@ -1799,6 +1847,8 @@ SELECT i.id_integrante, i.id_familia, i.numero_documento, i.tipo_documento,
 FROM rida.integrante i
 JOIN rida.familia fa ON fa.id_familia = i.id_familia
 JOIN rida.formulario_rida fo ON fo.id_formulario = fa.id_formulario
+LEFT JOIN rida.cat_tipo_documento_identidad tdi
+       ON tdi.id_tipo_documento_identidad = i.id_tipo_documento_identidad
 LEFT JOIN rida.cat_parentesco p ON p.id_parentesco = i.id_parentesco
 LEFT JOIN rida.cat_tipo_discapacidad d ON d.id_discapacidad = i.id_discapacidad
 LEFT JOIN rida.cat_enfermedad_cronica e ON e.id_enfermedad = i.id_enfermedad
@@ -1868,6 +1918,8 @@ def get_evento_integrantes(db: Session, identificador, user: dict | None = None)
             personas.append({
                 "numero_documento": i["numero_documento"],
                 "tipo_documento": i["tipo_documento"],
+                "tipo_documento_nombre": i["tipo_documento_nombre"],
+                "id_tipo_documento_identidad": i["id_tipo_documento_identidad"],
                 "nombre": i["nombre"],
                 "apellido": i["apellido"],
                 "nombre_completo": completa,
@@ -2208,6 +2260,8 @@ def buscar_personas(db: Session, f: dict | None = None, skip: int = 0, limit: in
     - nombre: nombre específico
     - apellido: apellido específico
     - numero_documento: carnet o certificado
+    - tipo_documento: código del catálogo (CARNET/CERTIFICADO)
+    - id_tipo_documento_identidad: FK al catálogo
     - fecha_nacimiento: fecha exacta
     - id_departamento, id_provincia, id_municipio: ubicación geográfica
     - id_parentesco: filtro por parentesco
@@ -2238,6 +2292,17 @@ def buscar_personas(db: Session, f: dict | None = None, skip: int = 0, limit: in
         conds.append("i.numero_documento = :numero_documento")
         params["numero_documento"] = f["numero_documento"]
     
+    if f.get("tipo_documento"):
+        codigo = str(f["tipo_documento"]).strip().upper()
+        if codigo == "CI":
+            codigo = "CARNET"
+        conds.append("i.tipo_documento = :tipo_documento")
+        params["tipo_documento"] = codigo
+
+    if f.get("id_tipo_documento_identidad"):
+        conds.append("i.id_tipo_documento_identidad = :id_tipo_documento_identidad")
+        params["id_tipo_documento_identidad"] = f["id_tipo_documento_identidad"]
+
     if f.get("fecha_nacimiento"):
         conds.append("i.fecha_nacimiento = :fecha_nacimiento")
         params["fecha_nacimiento"] = f["fecha_nacimiento"]
@@ -2281,6 +2346,8 @@ def buscar_personas(db: Session, f: dict | None = None, skip: int = 0, limit: in
     sql = f"""
         SELECT i.id_integrante, i.id_familia, i.nombre, i.apellido,
                i.fecha_nacimiento, i.sexo, i.numero_documento, i.tipo_documento,
+               i.id_tipo_documento_identidad,
+               COALESCE(tdi.nombre, i.tipo_documento) AS tipo_documento_nombre,
                i.id_parentesco, p.nombre AS parentesco_nombre,
                i.es_jefe, i.gestante_semanas, i.lactante_meses,
                i.id_discapacidad, d.nombre AS discapacidad_nombre,
@@ -2296,6 +2363,8 @@ def buscar_personas(db: Session, f: dict | None = None, skip: int = 0, limit: in
         LEFT JOIN edan.edan_localidades el ON el.id_edan_localidad = fa.id_edan_localidad
         LEFT JOIN shared.municipio m ON m.id = el.id_municipio
         LEFT JOIN shared.departamento dep ON dep.id = el.id_departamento
+        LEFT JOIN rida.cat_tipo_documento_identidad tdi
+               ON tdi.id_tipo_documento_identidad = i.id_tipo_documento_identidad
         LEFT JOIN rida.cat_parentesco p ON p.id_parentesco = i.id_parentesco
         LEFT JOIN rida.cat_tipo_discapacidad d ON d.id_discapacidad = i.id_discapacidad
         LEFT JOIN rida.cat_enfermedad_cronica e ON e.id_enfermedad = i.id_enfermedad

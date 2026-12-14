@@ -121,7 +121,8 @@ rida.cat_tipo_rehabilitacion ── 1:N ── rida.cat_insumo_rehabilitacion
 | `nombre`, `apellido` | VARCHAR | Renombrados desde `nombres`/`apellidos` (v2.20.0) |
 | `sexo` | CHAR(1) CHECK `M`/`F` | |
 | `fecha_nacimiento` | DATE | Base para grupos etarios |
-| `tipo_documento`, `numero_documento` | VARCHAR | |
+| `tipo_documento`, `numero_documento` | VARCHAR | `tipo_documento` guarda el código del catálogo (`CARNET`/`CERTIFICADO`) |
+| `id_tipo_documento_identidad` | FK → `rida.cat_tipo_documento_identidad` | v2.91.0; sincronizada con `tipo_documento` por trigger |
 | `numero_ci` | VARCHAR | Columna heredada (compatibilidad) |
 | `id_parentesco` | FK → `rida.cat_parentesco` | |
 | `es_jefe` | BOOLEAN | |
@@ -143,6 +144,22 @@ idx_integrante_unico_persona UNIQUE (tipo_documento,
 ```
 
 **Eliminadas en v2.20.0:** `medicacion_continua`, `actividad_economica`, `observaciones`.
+
+#### 3.3.1 `rida.cat_tipo_documento_identidad` (v2.91.0)
+
+| Columna | Tipo | Notas |
+|---|---|---|
+| `id_tipo_documento_identidad` | SERIAL PK | |
+| `codigo` | VARCHAR(30) UNIQUE NOT NULL | `CARNET`, `CERTIFICADO` |
+| `nombre` | VARCHAR(100) NOT NULL | "Carnet de Identidad", "Certificado de Nacimiento" |
+| `orden` | INTEGER | Orden de presentación |
+| `activo` | BOOLEAN DEFAULT TRUE | |
+
+Catálogo de tipo de documento de identidad del integrante. El trigger
+`trg_integrante_tipo_documento_identidad` (función
+`rida.fn_sync_integrante_tipo_documento_identidad`) mantiene sincronizados
+`integrante.id_tipo_documento_identidad` ↔ `integrante.tipo_documento`; acepta
+el alias heredado `CI` → `CARNET`. API: `GET /api/v2/rida/empadronamiento/cat-tipo-documento-identidad`.
 
 ### 3.4 `rida.ubicacion_familia` (v2.21.0)
 

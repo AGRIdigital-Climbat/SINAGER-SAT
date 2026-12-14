@@ -9,6 +9,7 @@ Reglas (PLAN_APIS_V2_EDAN.md, §20.14 LWW):
   (sintético v2.52: la identidad sobrevive al DELETE+INSERT de la app vieja).
 - Coexistencia: no se tocan columnas legacy ni índices `idx_seccion_*`.
 """
+import json
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
@@ -389,7 +390,8 @@ _CLAVES_DESCARTADAS = {"fotografia"}
 # ===========================================================================
 # Alcance (acceso por rol — espejo de las APIs v2 viejas)
 # ===========================================================================
-ROLES_LOCALES = (1, 6, 7)
+ROLES_LOCALES = (6, 7)
+ROLES_ESCRITURA = (1, 6, 7)
 
 
 def _norm_tipo(tipo: str) -> str:
@@ -453,14 +455,13 @@ def _check_acceso(db: Session, user: dict, id_localidad: int, escribir: bool = F
     **todo su municipio** (mapa/listado: `id_municipio` forzado del usuario),
     igual que el UGR ve el mapa; la ESCRITURA sigue siendo solo sobre lo propio
     (`id_usuario`)."""
-    if escribir and user.get("id_rol") not in ROLES_LOCALES:
+    if escribir and user.get("id_rol") not in ROLES_ESCRITURA:
         raise HTTPException(status_code=403, detail=(
-            "Las APIs nuevas solo permiten escribir a roles locales (6=UGR "
-            "Municipio, 7=Responsable Local), igual que las APIs viejas"))
+            "Las APIs nuevas solo permiten escribir a roles 1, 6 y 7"))
     loc = _loc_dueno(db, id_localidad)
-    # Escritura de roles propios (6/7): SOLO sobre lo propio (id_usuario),
-    # aunque la LECTURA se abra a todo el municipio vía _scope_lectura.
-    if escribir and user.get("id_rol") in service_viejo.ROLES_PROPIOS:
+    # La propiedad SOLO se exige a los roles locales (6/7). Rol 1 puede editar
+    # cualquier localidad (fuerza mayor auditada) por PUT /formularios/completo.
+    if escribir and user.get("id_rol") in ROLES_LOCALES:
         if loc["id_usuario"] != user.get("id_usuario"):
             raise HTTPException(status_code=403, detail="El formulario pertenece a otro usuario")
     sc = _scope_lectura(db, user)
@@ -577,6 +578,8 @@ def upsert_formulario(db: Session, user: dict, data: dict, validar: bool = True)
             # pueden autuar a su nombre; los nacionales/depto/municipio pueden
             # firmar por usuarios de su alcance (sync de un equipo).
             eff_uid = campos.get("id_usuario", user.get("id_usuario"))
+            if user.get("id_rol") == 1:
+                eff_uid = user.get("id_usuario")
             sc = _scope_lectura(db, user)
             if sc.get("id_usuario") and eff_uid != sc["id_usuario"]:
                 raise HTTPException(status_code=403, detail=(
@@ -1056,11 +1059,15 @@ def _validar_completo_payload(data: dict) -> UUID:
     return uuid_loc
 
 
-def _aplicar_completo(db: Session, user: dict, data: dict, uuid_loc: UUID) -> dict:
+def _aplicar_completo(db: Session, user: dict, data: dict, uuid_loc: UUID,
+                      preservar_ausentes: bool = False, auditar=None) -> dict:
     """Escribe el documento exacto (mutación). Asume payload YA validado por
-    `_validar_completo_payload` (POST crea / PUT aplica sobre lo existente)."""
-    # id_usuario es OPCIONAL: si no llega, upsert_formulario usa el token.
-    # Cabecera sin flags (los 23 se reconcilian al final, tras los datos)
+    `_validar_completo_payload` (POST crea / PUT aplica sobre lo existente).
+
+    `preservar_ausentes=True` (rol 1 editando una localidad ajena): solo hace
+    upserts; NO purga filas/viviendas ausentes ni marca fotos (rol 1 edita
+    contenido, no borra). `auditar(db, id_loc)` se ejecuta dentro de la
+    transacción final, antes del commit (auditoría de fuerza mayor)."""
     cab = {k: v for k, v in data.items() if k in _CABECERA_COLS and k not in GRUPOS_BD}
     cab["uuid_edan_localidad"] = data["uuid_edan_localidad"]
     form = upsert_formulario(db, user, cab, validar=False)
@@ -1068,11 +1075,11 @@ def _aplicar_completo(db: Session, user: dict, data: dict, uuid_loc: UUID) -> di
     id_loc = cabecera["id_edan_localidad"]
     ref_loc = str(cabecera["uuid_edan_localidad"])
 
-    # uuids intentados por sección 1:N (reemplazo exacto) + viviendas por dano
     payload_uuids: dict[str, set[str]] = {sec: set() for sec in TIPOS_SECCION}
     viviendas_payload: dict[int, set[str]] = {}
 
     resultados: list[dict] = []
+    hubo_mutacion_filas = False
     for clave_api, valor in data.items():
         if valor is None:
             continue
@@ -1082,8 +1089,6 @@ def _aplicar_completo(db: Session, user: dict, data: dict, uuid_loc: UUID) -> di
         tabla, es_11, _pk = TIPOS_SECCION[tipo]
         filas = _normalizar_seccion_valor(clave_api, valor)
 
-        # Solo se ESCRIBE la sección si su flag imp_* es true (contrato /completo);
-        # las reglas flag↔fila / sets / 1:1 ya las validó _validar_completo_payload
         flag_col = SECCION_FLAG_R.get(tipo)
         flag_val = data.get(flag_col) if flag_col else None
         if flag_val is not True:
@@ -1093,12 +1098,12 @@ def _aplicar_completo(db: Session, user: dict, data: dict, uuid_loc: UUID) -> di
             try:
                 item_datos = dict(item or {})
                 viviendas = item_datos.pop("viviendas", None)
-                # uuids intentados ANTES del upsert: un conflicto (409) no debe
-                # convertir la fila en "no enviada" y provocar su borrado.
                 uu_item = item_datos.get("uuid_registro")
                 if not es_11 and uu_item:
                     payload_uuids[tipo].add(str(uu_item))
-                fila = upsert_seccion(db, user, ref_loc, tipo, item_datos)
+                fila, mut_sec = upsert_seccion(db, user, ref_loc, tipo, item_datos)
+                if mut_sec:
+                    hubo_mutacion_filas = True
                 uu_dano = str(fila.get("uuid_registro"))
                 resultados.append({"indice": len(resultados), "tipo": tipo,
                                    "seccion": clave_api, "uuid_registro": uu_dano,
@@ -1107,10 +1112,13 @@ def _aplicar_completo(db: Session, user: dict, data: dict, uuid_loc: UUID) -> di
                     vv_set = set()
                     if viviendas is not None:
                         for vv in _normalizar_seccion_valor("viviendas", viviendas):
-                            if (vv or {}).get("uuid_registro"):
+                            vv = vv or {}
+                            if vv.get("uuid_registro"):
                                 vv_set.add(str(vv["uuid_registro"]))
                             try:
-                                v = upsert_vivienda(db, user, uu_dano, dict(vv))
+                                v, mut_v = upsert_vivienda(db, user, uu_dano, dict(vv))
+                                if mut_v:
+                                    hubo_mutacion_filas = True
                                 resultados.append({"indice": len(resultados), "tipo": "vivienda",
                                                    "uuid_registro": str(v.get("uuid_registro")),
                                                    "estado": "aplicado", "message": "OK"})
@@ -1142,13 +1150,15 @@ def _aplicar_completo(db: Session, user: dict, data: dict, uuid_loc: UUID) -> di
             f"SELECT uuid_registro FROM edan.{tabla} WHERE id_edan_localidad = :id"),
             {"id": id_loc})]
         if data.get(flag) is not True:
-            # imp=false ⇒ purga total (1:1 incluidas) + fotos a borrado_logico
+            if preservar_ausentes:
+                continue
             _marcar_fotos_borradas(db, sec, uu_exis)
             db.execute(text(f"DELETE FROM edan.{tabla} WHERE id_edan_localidad = :id"),
                        {"id": id_loc})
+            hubo_mutacion_filas = True
         elif es_11:
-            # imp=true 1:1 ⇒ exacto: debe quedar SOLO la fila que upsert escribió
-            # (si había filas legacy múltiples, se adopta la primera y el resto se borra)
+            if preservar_ausentes:
+                continue
             keep = db.execute(text(
                 f"SELECT uuid_registro FROM edan.{tabla} WHERE id_edan_localidad = :id"),
                 {"id": id_loc}).scalar()
@@ -1160,8 +1170,10 @@ def _aplicar_completo(db: Session, user: dict, data: dict, uuid_loc: UUID) -> di
                     DELETE FROM edan.{tabla}
                     WHERE id_edan_localidad = :id AND uuid_registro = ANY(CAST(:uu AS uuid[]))
                 """), {"id": id_loc, "uu": extras})
+                hubo_mutacion_filas = True
         else:
-            # imp=true 1:N ⇒ reemplazo exacto: borra las no enviadas
+            if preservar_ausentes:
+                continue
             permitidos = payload_uuids.get(sec) or set()
             a_borrar = [u for u in uu_exis if u not in permitidos]
             _marcar_fotos_borradas(db, sec, a_borrar)
@@ -1170,33 +1182,40 @@ def _aplicar_completo(db: Session, user: dict, data: dict, uuid_loc: UUID) -> di
                     DELETE FROM edan.{tabla}
                     WHERE id_edan_localidad = :id AND uuid_registro = ANY(CAST(:uu AS uuid[]))
                 """), {"id": id_loc, "uu": a_borrar})
-    # viviendas (hijas 1:N de danos_vivienda 1:1): reemplazo exacto por dano
-    for id_d, permitidos in viviendas_payload.items():
-        uu_exis = [str(r[0]) for r in db.execute(text(
-            "SELECT uuid_registro FROM edan.edan_localidades_viviendas "
-            "WHERE id_dano_vivienda = :d"), {"d": id_d})]
-        a_borrar = [u for u in uu_exis if u not in permitidos]
-        _marcar_fotos_borradas(db, "vivienda", a_borrar)
-        if a_borrar:
-            db.execute(text("""
-                DELETE FROM edan.edan_localidades_viviendas
-                WHERE id_dano_vivienda = :d AND uuid_registro = ANY(CAST(:uu AS uuid[]))
-            """), {"d": id_d, "uu": a_borrar})
+                hubo_mutacion_filas = True
+    if not preservar_ausentes:
+        for id_d, permitidos in viviendas_payload.items():
+            uu_exis = [str(r[0]) for r in db.execute(text(
+                "SELECT uuid_registro FROM edan.edan_localidades_viviendas "
+                "WHERE id_dano_vivienda = :d"), {"d": id_d})]
+            a_borrar = [u for u in uu_exis if u not in permitidos]
+            _marcar_fotos_borradas(db, "vivienda", a_borrar)
+            if a_borrar:
+                db.execute(text("""
+                    DELETE FROM edan.edan_localidades_viviendas
+                    WHERE id_dano_vivienda = :d AND uuid_registro = ANY(CAST(:uu AS uuid[]))
+                """), {"d": id_d, "uu": a_borrar})
+                hubo_mutacion_filas = True
 
-    # Flags: el documento declara las 14 EXACTAMENTE; grup_* := OR(miembros)
-    cambios: dict[str, bool] = {flag: bool(data.get(flag)) for flag in SECCION_FLAG}
-    cambios.update(_grupos_planos_desde_flags(cambios))
+    cambios_flags: dict[str, bool] = {flag: bool(data.get(flag)) for flag in SECCION_FLAG}
+    cambios_flags.update(_grupos_planos_desde_flags(cambios_flags))
     actual = db.execute(text(
         "SELECT * FROM edan.edan_localidades WHERE id_edan_localidad = :id"),
         {"id": id_loc}).mappings().first()
-    diff = [k for k, v in cambios.items() if actual[k] != v]
+    diff = [k for k, v in cambios_flags.items() if actual[k] != v]
     if diff:
         sets = ", ".join(f"{k} = :{k}" for k in diff)
         db.execute(text(f"""
-            UPDATE edan.edan_localidades SET {sets}, fecha_modificacion = now()
+            UPDATE edan.edan_localidades SET {sets}
             WHERE id_edan_localidad = :id
-        """), {**{k: cambios[k] for k in diff}, "id": id_loc})
+        """), {**{k: cambios_flags[k] for k in diff}, "id": id_loc})
     _exigir_enviados_validos(db, id_loc)
+    if hubo_mutacion_filas or diff:
+        service_viejo._bump_localidad_fecha(db, id_loc)
+    if actual["id_edan"] is not None:
+        service_viejo._recalcular_totales_edan(db, actual["id_edan"])
+    if auditar is not None:
+        auditar(db, id_loc)
     db.commit()
 
     return {
@@ -1206,6 +1225,90 @@ def _aplicar_completo(db: Session, user: dict, data: dict, uuid_loc: UUID) -> di
         "errores": sum(1 for r in resultados if r["estado"] == "error"),
         "formulario": get_formulario_completo(db, ref_loc, user),
     }
+
+
+def _validar_rol1_sin_borrado(db: Session, data: dict, id_loc: int) -> None:
+    """Rol 1 SOLO edita contenido: no puede desactivar (`imp_*=false`) una
+    sección que ya tiene filas, porque eso las borraría (rol 1 no borra)."""
+    for flag, sec in SECCION_FLAG.items():
+        if data.get(flag) is True:
+            continue
+        tabla = TIPOS_SECCION[sec][0]
+        n = db.execute(text(
+            f"SELECT count(*) FROM edan.{tabla} WHERE id_edan_localidad = :id"),
+            {"id": id_loc}).scalar()
+        if n:
+            legacy = SECCION_LEGACY.get(sec, sec)
+            raise HTTPException(status_code=400, detail=(
+                f"El rol 1 no puede desactivar la sección '{legacy}' porque "
+                f"tiene {n} fila(s): solo puede editar contenido. Para borrar "
+                f"use una cuenta con rol 6 o 7 (UGR/Responsable Local)."))
+
+
+def _registrar_fuerza_mayor(db: Session, id_loc: int, user: dict, uuid_loc: str,
+                            antes: dict, cambios: list[str]) -> None:
+    """Audita una edición de fuerza mayor (rol 1 sobre localidad ajena).
+
+    Inserta antes/después de cabecera y secciones en
+    `edan.edan_localidades_edicion_fuerza_mayor` y marca las 4 columnas de
+    fuerza mayor de la localidad. Se ejecuta dentro de la transacción final de
+    `_aplicar_completo`, antes de su commit."""
+    despues = get_formulario_completo(db, uuid_loc, user, comprimido=False,
+                                      chequear_acceso=False)
+    cab_antes = antes.get("cabecera") or {}
+    cab_despues = despues.get("cabecera") or {}
+    claves_cab = sorted(
+        (set(_CABECERA_COLS) | set(SECCION_FLAG) | set(GRUPOS_BD))
+        - {"fecha_modificacion", "fecha_creacion"}
+    )
+    cab_campos = [k for k in claves_cab
+                  if not _cmp_iguales(cab_antes.get(k), cab_despues.get(k))]
+
+    sec_antes: dict[str, Any] = {}
+    sec_despues: dict[str, Any] = {}
+    campos = [f"cabecera.{k}" for k in cab_campos]
+    for sec in cambios:
+        if sec == "cabecera":
+            continue
+        legacy = SECCION_LEGACY.get(sec, sec)
+        campos.append(legacy)
+        # `get_formulario_completo` devuelve las secciones PLANAS (al mismo
+        # nivel que "cabecera"), no dentro de un nodo "secciones".
+        sec_antes[legacy] = antes.get(legacy)
+        sec_despues[legacy] = despues.get(legacy)
+    if not campos:
+        campos = list(cambios)
+
+    valores_anteriores: dict[str, Any] = {}
+    valores_nuevos: dict[str, Any] = {}
+    if cab_campos:
+        valores_anteriores["cabecera"] = {k: cab_antes.get(k) for k in cab_campos}
+        valores_nuevos["cabecera"] = {k: cab_despues.get(k) for k in cab_campos}
+    if sec_antes:
+        valores_anteriores["secciones"] = sec_antes
+        valores_nuevos["secciones"] = sec_despues
+
+    campos_txt = ",".join(campos)
+    db.execute(text("""
+        INSERT INTO edan.edan_localidades_edicion_fuerza_mayor
+            (id_edan_localidad, id_usuario_editor, campos_editados,
+             valores_anteriores, valores_nuevos)
+        VALUES (:id, :uid, :campos, CAST(:ant AS jsonb), CAST(:nue AS jsonb))
+    """), {
+        "id": id_loc,
+        "uid": user.get("id_usuario"),
+        "campos": campos_txt,
+        "ant": json.dumps(valores_anteriores, default=str, ensure_ascii=False),
+        "nue": json.dumps(valores_nuevos, default=str, ensure_ascii=False),
+    })
+    db.execute(text("""
+        UPDATE edan.edan_localidades
+        SET edicion_fuerza_mayor = true,
+            id_usuario_editor_fuerza_mayor = :uid,
+            fecha_edicion_fuerza_mayor = now(),
+            campos_editados_fuerza_mayor = :campos
+        WHERE id_edan_localidad = :id
+    """), {"uid": user.get("id_usuario"), "campos": campos_txt, "id": id_loc})
 
 
 def upsert_formulario_completo(db: Session, user: dict, data: dict) -> dict:
@@ -1261,23 +1364,58 @@ def put_formulario_completo(db: Session, user: dict, data: dict) -> dict:
             f"POST /formularios/completo."))
     _check_acceso(db, user, existente["id_edan_localidad"], escribir=True)
 
-    cambios = _diff_completo(db, data, existente)
+    # Rol 1 editando una localidad ajena = fuerza mayor: puede editar todo el
+    # contenido, pero NO borrar (solo upserts; sin fotos) y queda auditado.
+    es_fm = (user.get("id_rol") == 1
+             and existente["id_usuario"] != user.get("id_usuario"))
+    if es_fm:
+        _validar_rol1_sin_borrado(db, data, existente["id_edan_localidad"])
+
+    cambios = _diff_completo(db, data, existente, preservar_ausentes=es_fm)
     if not cambios:
         return {"hubo_cambios": False, "cambios": [], "resultados": [],
                 "aplicados": 0, "conflictos": 0, "errores": 0,
+                "edicion_fuerza_mayor": False,
                 "formulario": get_formulario_completo(db, str(uuid_loc), user)}
 
-    res = _aplicar_completo(db, user, data, uuid_loc)
-    return {"hubo_cambios": True, "cambios": cambios, **res}
+    antes = None
+    auditar = None
+    if es_fm:
+        antes = get_formulario_completo(db, str(uuid_loc), user,
+                                        comprimido=False, chequear_acceso=False)
+
+        def _auditar_cb(db_: Session, id_loc_: int) -> None:
+            _registrar_fuerza_mayor(db_, id_loc_, user, str(uuid_loc),
+                                    antes, cambios)
+        auditar = _auditar_cb
+
+    res = _aplicar_completo(db, user, data, uuid_loc,
+                            preservar_ausentes=es_fm, auditar=auditar)
+    respuesta = {"hubo_cambios": True, "cambios": cambios, **res}
+    if es_fm:
+        cab = res["formulario"]["cabecera"]
+        respuesta.update({
+            "edicion_fuerza_mayor": cab.get("edicion_fuerza_mayor", True),
+            "id_usuario_editor_fuerza_mayor": cab.get("id_usuario_editor_fuerza_mayor"),
+            "fecha_edicion_fuerza_mayor": cab.get("fecha_edicion_fuerza_mayor"),
+            "campos_editados_fuerza_mayor": cab.get("campos_editados_fuerza_mayor"),
+        })
+    else:
+        respuesta["edicion_fuerza_mayor"] = False
+    return respuesta
 
 
-def _diff_completo(db: Session, data: dict, loc: dict) -> list[str]:
+def _diff_completo(db: Session, data: dict, loc: dict,
+                   preservar_ausentes: bool = False) -> list[str]:
     """Qué habría que escribir si se aplicara el documento (PUT /completo).
 
     Devuelve [] si el payload es EQUIVALENTE a lo almacenado (no-op: cero
     escrituras) o la lista de qué cambiaría: "cabecera" y/o el nombre de cada
     sección con cambios reales de flag, filas o viviendas. Conservador ante la
-    duda (compara solo lo que el upsert escribiría)."""
+    duda (compara solo lo que el upsert escribiría).
+
+    `preservar_ausentes=True` (rol 1 editando): las filas/viviendas que no
+    vienen en el payload NO cuentan como cambio (no se borran)."""
     cambios: list[str] = []
     id_loc = loc["id_edan_localidad"]
 
@@ -1291,6 +1429,8 @@ def _diff_completo(db: Session, data: dict, loc: dict) -> list[str]:
 
     for flag, sec in SECCION_FLAG.items():
         if data.get(flag) is not True:
+            if preservar_ausentes:
+                continue              # rol 1 no desactiva/purga (validado aparte)
             # flag=false: cambia solo si hay filas que purgar
             tabla = TIPOS_SECCION[sec][0]
             n = db.execute(text(
@@ -1302,12 +1442,14 @@ def _diff_completo(db: Session, data: dict, loc: dict) -> list[str]:
         if not loc.get(flag):
             cambios.append(sec)      # se activa (además de lo que traigan las filas)
             continue
-        if _diff_seccion_filas(db, data, sec, loc):
+        if _diff_seccion_filas(db, data, sec, loc,
+                               preservar_ausentes=preservar_ausentes):
             cambios.append(sec)
     return cambios
 
 
-def _diff_seccion_filas(db: Session, data: dict, sec: str, loc: dict) -> bool:
+def _diff_seccion_filas(db: Session, data: dict, sec: str, loc: dict,
+                        preservar_ausentes: bool = False) -> bool:
     """¿Las filas del payload difieren de las almacenadas de esa sección?"""
     tabla, es_11, _pk = TIPOS_SECCION[sec]
     filas_payload: list[dict] = []
@@ -1333,7 +1475,8 @@ def _diff_seccion_filas(db: Session, data: dict, sec: str, loc: dict) -> bool:
             id_d = db_rows[0].get("id_dano_vivienda")
             if id_d is None:
                 return True
-            return _diff_hijas(db, id_d, filas_payload[0].get("viviendas"))
+            return _diff_hijas(db, id_d, filas_payload[0].get("viviendas"),
+                               preservar_ausentes=preservar_ausentes)
         return False
 
     dbmap = {str(r["uuid_registro"]): r for r in db_rows}
@@ -1345,7 +1488,7 @@ def _diff_seccion_filas(db: Session, data: dict, sec: str, loc: dict) -> bool:
         vistos.add(uu)
         if _diff_fila(sec, dbmap[uu], item):
             return True
-    if set(dbmap) - vistos:
+    if not preservar_ausentes and set(dbmap) - vistos:
         return True                        # filas no enviadas -> se borran
     return False
 
@@ -1365,13 +1508,15 @@ def _diff_fila(sec: str, dbrow: dict, item: dict) -> bool:
     return False
 
 
-def _diff_hijas(db: Session, id_dano, vv_payload) -> bool:
+def _diff_hijas(db: Session, id_dano, vv_payload,
+                preservar_ausentes: bool = False) -> bool:
     """¿Las viviendas[] del payload difieren de las hijas almacenadas?"""
     db_hijas = {str(r["uuid_registro"]): dict(r) for r in db.execute(text(
         "SELECT * FROM edan.edan_localidades_viviendas WHERE id_dano_vivienda = :d"),
         {"d": id_dano}).mappings().all()}
     if vv_payload is None:
-        return bool(db_hijas)             # sin nodo viviendas = purga de hijas
+        # sin nodo viviendas = purga de hijas (salvo rol 1: preserva)
+        return False if preservar_ausentes else bool(db_hijas)
     plist = [v or {} for v in _normalizar_seccion_valor("viviendas", vv_payload)]
     vistos: set[str] = set()
     for it in plist:
@@ -1382,6 +1527,8 @@ def _diff_hijas(db: Session, id_dano, vv_payload) -> bool:
         for k in ("tipo_dano", "coordenada_lat", "coordenada_lon"):
             if k in it and not _cmp_iguales(db_hijas[uu].get(k), it[k]):
                 return True
+    if preservar_ausentes:
+        return False
     return bool(set(db_hijas) - vistos)    # hijas no enviadas -> se borran
 
 
@@ -1454,7 +1601,8 @@ def get_formulario_completo(db: Session, ref: str, user: dict, comprimido: bool 
 # Secciones (14 tablas) — LWW: gana el último que llega (sin versiones/409)
 # ===========================================================================
 def upsert_seccion(db: Session, user: dict, uuid_loc_ref: str, tipo: str, data: dict,
-                   uuid_fila: str | None = None) -> dict:
+                   uuid_fila: str | None = None) -> tuple[dict, bool]:
+    """Devuelve (fila, mutado). mutado=True si hubo INSERT o UPDATE real."""
     tipo = _norm_tipo(tipo)
     if tipo not in TIPOS_SECCION:
         raise HTTPException(status_code=400, detail=f"Tipo de sección inválido: {tipo}. Válidos: {sorted(TIPOS_SECCION)}")
@@ -1493,6 +1641,7 @@ def upsert_seccion(db: Session, user: dict, uuid_loc_ref: str, tipo: str, data: 
             WHERE uuid_registro = :u AND id_edan_localidad = :id
         """), {"u": uuid_registro, "id": loc["id_edan_localidad"]}).mappings().first()
 
+    mutado = False
     try:
         if existente:
             # LWW + IDEMPOTENCIA (§20.15): solo escribir lo que REALMENTE
@@ -1506,6 +1655,7 @@ def upsert_seccion(db: Session, user: dict, uuid_loc_ref: str, tipo: str, data: 
                     UPDATE edan.{tabla} SET {sets}, fecha_modificacion = now()
                     WHERE {pk} = :_pk
                 """), {**diffs, "_pk": existente[pk]})
+                mutado = True
         else:
             cols = ["id_edan_localidad", "uuid_registro", "id_seccion", "fecha_modificacion", *campos]
             col_names = ", ".join(cols)
@@ -1519,11 +1669,12 @@ def upsert_seccion(db: Session, user: dict, uuid_loc_ref: str, tipo: str, data: 
                 INSERT INTO edan.{tabla} ({col_names})
                 VALUES ({placeholders})
             """), params)
+            mutado = True
         db.commit()
     except IntegrityError as e:
         db.rollback()
         raise db_error(e)
-    return get_seccion_fila(db, user, uuid_loc_ref, tipo, str(uuid_registro) if not es_11 else None)
+    return get_seccion_fila(db, user, uuid_loc_ref, tipo, str(uuid_registro) if not es_11 else None), mutado
 
 
 def get_seccion_filas(db: Session, user: dict, uuid_loc_ref: str, tipo: str,
@@ -1654,7 +1805,8 @@ def _dano_por_ref(db: Session, ref: str) -> dict:
 
 
 def upsert_vivienda(db: Session, user: dict, ref_dano: str, data: dict,
-                    uuid_vivienda: str | None = None) -> dict:
+                    uuid_vivienda: str | None = None) -> tuple[dict, bool]:
+    """Devuelve (vivienda, mutado). mutado=True si hubo INSERT o UPDATE real."""
     dano = _dano_por_ref(db, ref_dano)
     _check_acceso(db, user, dano["id_edan_localidad"], escribir=True)
     uuid_v = _parse_uuid(data.get("uuid_registro") or uuid_vivienda, "uuid_registro")
@@ -1669,7 +1821,7 @@ def upsert_vivienda(db: Session, user: dict, ref_dano: str, data: dict,
 
     # fotografia en el payload: aceptada y descartada (la sube POST /fotografias)
     campos = {k: data.get(k) for k in ("coordenada_lat", "coordenada_lon") if data.get(k) is not None}
-
+    mutado = False
     try:
         if existente:
             # LWW + IDEMPOTENCIA (§20.15): solo escribir lo que difiere
@@ -1682,6 +1834,7 @@ def upsert_vivienda(db: Session, user: dict, ref_dano: str, data: dict,
                     UPDATE edan.edan_localidades_viviendas SET {sets}, fecha_modificacion = now()
                     WHERE id_vivienda = :_pk
                 """), {**diffs, "_pk": existente["id_vivienda"]})
+                mutado = True
         else:
             cols = ["id_dano_vivienda", "uuid_registro", "tipo_dano", "fecha_modificacion", *campos]
             col_names = ", ".join(cols)
@@ -1691,11 +1844,12 @@ def upsert_vivienda(db: Session, user: dict, ref_dano: str, data: dict,
                 VALUES ({placeholders})
             """), {**campos, "id_dano_vivienda": dano["id_dano_vivienda"], "uuid_registro": uuid_v,
                    "tipo_dano": tipo_dano, "fecha_modificacion": datetime.now()})
+            mutado = True
         db.commit()
     except IntegrityError as e:
         db.rollback()
         raise db_error(e)
-    return get_vivienda(db, user, ref_dano, str(uuid_v))
+    return get_vivienda(db, user, ref_dano, str(uuid_v)), mutado
 
 
 def get_viviendas(db: Session, user: dict, ref_dano: str,

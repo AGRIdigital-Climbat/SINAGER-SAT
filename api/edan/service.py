@@ -1390,10 +1390,17 @@ def update_localidad(db: Session, id_localidad: int, data: dict, _user: dict | N
                   {"id": id_localidad})
     if not parent:
         return None
+
+    # Rol 1 (superadmin) solo puede editar SUS PROPIAS localidades (id_usuario == id_usuario del token)
+    # Rol 6 y 7 solo editan sus propias localidades (verificado en router con ROLES_LOCALES)
+    if _user and _user.get("id_rol") == 1 and parent.get("id_usuario") != _user.get("id_usuario"):
+        raise HTTPException(status_code=403,
+                            detail="Rol 1 solo puede editar sus propias localidades")
+
     es_fuerza_mayor = (
         bool(_user)
         and _user.get("id_rol") == 1
-        and parent.get("id_usuario") != _user.get("id_usuario")
+        and parent.get("id_usuario") == _user.get("id_usuario")
     )
     nuevo_estado = data.get("id_edan_localidad_estado")
     obs = data.get("observacion_estado")
@@ -2697,14 +2704,17 @@ def sync_upsert(db: Session, data: dict, uid: int) -> dict:
             "aplicado": True, "conflicto": False, "data": result}
 
 
-def list_edans_sync(db: Session, id_usuario: int, fecha_desde: str | None = None,
+def list_edans_sync(db: Session, id_usuario: int | None = None, fecha_desde: str | None = None,
                     skip: int = 0, limit: int = 50):
-    conds = ["e.id_usuario_ugr = :uid"]
-    params: dict = {"uid": id_usuario}
+    conds = []
+    params: dict = {}
+    if id_usuario is not None:
+        conds.append("e.id_usuario_ugr = :uid")
+        params["uid"] = id_usuario
     if fecha_desde:
         conds.append("e.fecha_modificacion >= :fecha_desde")
         params["fecha_desde"] = fecha_desde
-    where = " AND ".join(conds)
+    where = " AND ".join(conds) if conds else "1=1"
     total = db.execute(text(f"SELECT COUNT(*) FROM edan.edan e WHERE {where}"), params).scalar()
     rows = _rows(db, f"""
         {SQL_EDAN}
@@ -2788,16 +2798,19 @@ def localidad_sync_upsert(db: Session, data: dict, uid: int) -> dict:
             "aplicado": True, "conflicto": False, "data": result}
 
 
-def list_localidades_sync(db: Session, id_usuario: int, fecha_desde: str | None = None,
+def list_localidades_sync(db: Session, id_usuario: int | None = None, fecha_desde: str | None = None,
                           skip: int = 0, limit: int = 50):
     """Pull para el móvil: sus propias localidades (incluye cambios de estado
     hechos por el UGR y tombstones para borrar localmente)."""
-    conds = ["l.id_usuario = :uid"]
-    params: dict = {"uid": id_usuario}
+    conds = []
+    params: dict = {}
+    if id_usuario is not None:
+        conds.append("l.id_usuario = :uid")
+        params["uid"] = id_usuario
     if fecha_desde:
         conds.append("l.fecha_modificacion >= :fecha_desde")
         params["fecha_desde"] = fecha_desde
-    where = " AND ".join(conds)
+    where = " AND ".join(conds) if conds else "1=1"
     total = db.execute(text(f"SELECT COUNT(*) FROM edan.edan_localidades l WHERE {where}"), params).scalar()
     rows = _rows(db, f"""
         SELECT id_edan_localidad FROM edan.edan_localidades l
@@ -3499,7 +3512,7 @@ def _filters(f: dict, alias: str = "e") -> tuple[list[str], dict]:
 ROLES_NACIONAL = (1, 2, 3, 4)
 ROLES_DEPARTAMENTAL = (5, 9)
 ROLES_MUNICIPAL = (8,)
-ROLES_PROPIOS = (1, 6, 7)
+ROLES_PROPIOS = (6, 7)
 
 
 def aplica_scope_geografico(user: dict) -> bool:

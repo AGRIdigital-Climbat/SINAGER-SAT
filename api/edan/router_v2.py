@@ -49,7 +49,7 @@ TAG_NECESIDAD_HUMANITARIA = "EDAN_LOCALIDADES > Necesidades Humanitarias"
 TAG_DOCUMENTO = "EDAN_LOCALIDADES > edan_local_completo"
 TAG_BUSCAR = "EDAN_LOCALIDADES > Buscar"
 
-ROLES_LOCALES = (1, 6, 7)  # UGR municipio + Responsable local + superadmin
+ROLES_LOCALES = (6, 7)  # UGR municipio + Responsable local
 
 PATH_TO_SCHEMA = {
     "impacto-poblacion": ImpactoPoblacion,
@@ -258,7 +258,7 @@ def obtener_documento(id_localidad: str, db: Session = Depends(get_db), _user=De
 
 @router.post("/localidades/documento", status_code=201,
              tags=[TAG_EDAN_LOCALIDADES, TAG_DOCUMENTO],
-             dependencies=[Depends(require_rol(*ROLES_LOCALES))],
+             dependencies=[Depends(require_rol(1, 6, 7))],
              response_model=SuccessResponse,
              responses={201: {"model": LocalidadDocumentoResponse}},
              summary="Crear localidad completa (todo en uno, siempre compacto)",

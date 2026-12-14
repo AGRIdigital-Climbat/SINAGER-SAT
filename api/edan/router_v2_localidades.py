@@ -20,7 +20,7 @@ TAG_SERVICIOS_CON_FOTO = "EDAN_LOCALIDADES > Servicios Basicos (con foto)"
 TAG_UNIDADES_CON_FOTO = "EDAN_LOCALIDADES > Unidades Educativas (con foto)"
 TAG_INFRA_PROD_CON_FOTO = "EDAN_LOCALIDADES > Infra Productiva (con foto)"
 
-ROLES_LOCALES = (1, 6, 7)
+ROLES_LOCALES = (6, 7)
 
 
 async def _upload_to_localidad(file: UploadFile, db: Session, id_localidad: str, _user: dict) -> str:

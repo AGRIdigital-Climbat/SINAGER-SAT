@@ -16,7 +16,7 @@ TAG_EDAN            = "EDAN"
 TAG_EDAN_LOCALIDADES = "EDAN_LOCALIDADES"
 
 # Roles que solo acceden a sus propios registros (patrón REA)
-ROLES_LOCALES = (1, 6, 7)          # CRUD localidades (UGR municipio + Responsable local + superadmin)
+ROLES_LOCALES = (6, 7)          # CRUD localidades (UGR municipio + Responsable local)
 ROLES_EDAN_CREA = (1, 6)          # Solo UGR municipio y superadmin crean EDAN consolidado
 ROLES_LECTURA = (6, 7, 8)       # Lectura (incluye alcalde)
 
@@ -324,7 +324,7 @@ def sync_pull(
     db: Session = Depends(get_db),
     _user=Depends(get_current_user),
 ):
-    uid = _user["id_usuario"] if _user["id_rol"] in ROLES_LOCALES else (id_usuario or _user["id_usuario"])
+    uid = None if _user["id_rol"] == 1 else (_user["id_usuario"] if _user["id_rol"] in ROLES_LOCALES else (id_usuario or _user["id_usuario"]))
     data, total = service.list_edans_sync(db, uid, fecha_desde=fecha_desde, skip=skip, limit=limit)
     return SuccessResponse(message="EDANs sincronizados correctamente", data=data, total=total)
 
@@ -371,7 +371,7 @@ def localidad_sync_pull(
     db: Session = Depends(get_db),
     _user=Depends(get_current_user),
 ):
-    uid = _user["id_usuario"] if _user["id_rol"] in ROLES_LOCALES else (id_usuario or _user["id_usuario"])
+    uid = None if _user["id_rol"] == 1 else (_user["id_usuario"] if _user["id_rol"] in ROLES_LOCALES else (id_usuario or _user["id_usuario"]))
     data, total = service.list_localidades_sync(db, uid, fecha_desde=fecha_desde, skip=skip, limit=limit)
     return SuccessResponse(message="EDAN localidades para sincronización listadas correctamente", data=data, total=total)
 

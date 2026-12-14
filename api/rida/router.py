@@ -10,6 +10,7 @@ from . import service
 from .schemas import (
     CatTipoAlbergueResponse,
     CatParentescoResponse, CatTipoDiscapacidadResponse,
+    CatTipoDocumentoIdentidadResponse,
     FormularioRidaCreate, FormularioRidaUpdate, FormularioRidaResponse,
     FamiliaCreate, FamiliaUpdate, FamiliaResponse,
     IntegranteCreate, IntegranteUpdate, IntegranteResponse,
@@ -57,6 +58,18 @@ def listar_cat_parentesco(db: Session = Depends(get_db)):
 def listar_cat_tipo_discapacidad(db: Session = Depends(get_db)):
     data = service.catalogo_discapacidades(db)
     return SuccessResponse(message="Tipos de discapacidad listados correctamente", data=data, total=len(data))
+
+
+@router.get("/cat-tipo-documento-identidad", tags=[TAG_EMPADRONAMIENTO],
+            response_model=DataListResponse[CatTipoDocumentoIdentidadResponse],
+            summary="Tipos de documento de identidad",
+            description="Catálogo rida.cat_tipo_documento_identidad (activos, lista completa). "
+                        "Valores sembrados: CARNET (Carnet de Identidad) y "
+                        "CERTIFICADO (Certificado de Nacimiento).")
+def listar_cat_tipo_documento_identidad(db: Session = Depends(get_db)):
+    data = service.catalogo_tipos_documento_identidad(db)
+    return SuccessResponse(message="Tipos de documento de identidad listados correctamente",
+                           data=data, total=len(data))
 
 
 # ============================================================================
@@ -588,7 +601,8 @@ def sync_empadronamiento(
                         "- **apellido**: apellido específico\n"
                         "- **numero_documento**: carnet o certificado\n"
                         "- **fecha_nacimiento**: fecha exacta (YYYY-MM-DD)\n"
-                        "- **tipo_documento**: CARNET o CERTIFICADO\n"
+                        "- **tipo_documento**: código del catálogo (CARNET o CERTIFICADO)\n"
+                        "- **id_tipo_documento_identidad**: FK al catálogo de tipo de documento\n"
                         "- **sexo**: M o F\n"
                         "- **id_departamento/provincia/municipio**: ubicación\n"
                         "- **es_jefe**: True/False\n"
@@ -600,7 +614,8 @@ def buscar_personas(
     apellido: str | None = Query(None, description="Filtrar por apellido"),
     numero_documento: str | None = Query(None, description="Número de documento exacto"),
     fecha_nacimiento: str | None = Query(None, description="Fecha de nacimiento (YYYY-MM-DD)"),
-    tipo_documento: str | None = Query(None, description="CARNET o CERTIFICADO"),
+    tipo_documento: str | None = Query(None, description="Código del catálogo: CARNET o CERTIFICADO"),
+    id_tipo_documento_identidad: int | None = Query(None, description="Filtrar por id del catálogo de tipo de documento"),
     sexo: str | None = Query(None, description="M o F"),
     id_departamento: int | None = Query(None, description="Filtrar por departamento"),
     id_provincia: int | None = Query(None, description="Filtrar por provincia"),
@@ -616,7 +631,8 @@ def buscar_personas(
     filters = {k: v for k, v in {
         "busqueda": busqueda, "nombre": nombre, "apellido": apellido,
         "numero_documento": numero_documento, "fecha_nacimiento": fecha_nacimiento,
-        "tipo_documento": tipo_documento, "sexo": sexo,
+        "tipo_documento": tipo_documento,
+        "id_tipo_documento_identidad": id_tipo_documento_identidad, "sexo": sexo,
         "id_departamento": id_departamento, "id_provincia": id_provincia,
         "id_municipio": id_municipio, "id_parentesco": id_parentesco,
         "es_jefe": es_jefe,

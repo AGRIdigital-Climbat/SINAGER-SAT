@@ -1,10 +1,12 @@
 # EDAN_localidad_fuerza_mayor_v292.md
 
+> **Actualización 2026-12-14:** la implementación final de la edición de fuerza mayor para rol 1 es `PUT /api/v2/edan/formularios/completo` (ver [`EDAN_rol1_edita_completo_v292.md`](EDAN_rol1_edita_completo_v292.md)). El `PUT /{id}/localidades/{id_localidad}` legacy queda restringido a roles 6/7 en el working tree actual; las referencias a rol 1 en este documento son el histórico de la primera implementación.
+
 ## 1. Contexto
 - Esquema/módulo: `edan` (localidades EDAN). Tablas: `edan.edan_localidades`, `edan.edan`, `edan.edan_localidades_edicion_fuerza_mayor`.
 - Rama: `release/terminado`. Estado: working tree (sin commit final; checkpoint previo `27c6ad2`). Fecha: 2026-12-12.
 - Migración aplicada en dev: `v2.90.0_edan_localidad_edicion_fuerza_mayor.sql` (2 pasadas, idempotente).
-- No hay cambio de endpoints: el mismo `PUT /{id}/localidades/{id_localidad}` ahora soporta edición de fuerza mayor para rol 1.
+- Endpoint final de fuerza mayor para rol 1: `PUT /api/v2/edan/formularios/completo` (documento completo). El `PUT /{id}/localidades/{id_localidad}` legacy queda restringido a roles 6/7 en el working tree actual.
 
 ## 2. Objetivo y decisiones
 - Objetivo: permitir que rol 1 (`superadmin`) edite CUALQUIER localidad EDAN (no solo la propia) por fuerza mayor, con registro completo de auditoría: quién editó, cuándo, qué campos cambiaron, valores antes y después.
@@ -62,10 +64,10 @@
 - Índices: `idx_edicion_fuerza_mayor_localidad`, `idx_edicion_fuerza_mayor_usuario`, `idx_edicion_fuerza_mayor_fecha`.
 
 ## 6. APIs y esquemas
-### Endpoint tocado
+### Endpoint tocado (histórico legacy)
 | Método | Ruta | Auth | Cambio |
 |---|---|---|---|
-| PUT | `/api/v{1,2}/edan/{id}/localidades/{id_localidad}` | JWT `get_current_user` + `module_permiso("EDAN")` + `ROLES_LOCALES` (1,6,7) | Rol 1 puede editar cualquier localidad. Si es fuerza mayor, respuesta incluye `edicion_fuerza_mayor=true`, `campos_editados_fuerza_mayor=[...]`, `id_usuario_editor_fuerza_mayor`, `fecha_edicion_fuerza_mayor`. |
+| PUT | `/api/v{1,2}/edan/{id}/localidades/{id_localidad}` | JWT `get_current_user` + `module_permiso("EDAN")` + `ROLES_LOCALES` (6,7 en el working tree actual) | **Histórico:** la primera implementación apuntó a este PUT; la ruta final para rol 1 es `PUT /api/v2/edan/formularios/completo` (ver `EDAN_rol1_edita_completo_v292.md`). |
 
 ### Envelope de respuesta (ejemplo)
 ```json
@@ -145,11 +147,10 @@ SELECT id_edan, total_poblacion_afectada, total_familias_damnificadas
 FROM edan.edan WHERE id_edan = (SELECT id_edan FROM edan.edan_localidades WHERE id_edan_localidad = 456);
 ```
 
-### curl (ejemplos; usar `$TOKEN` válido de rol 1)
-- PUT con `total_poblacion_afectada=2` en localidad ajena → `200`; respuesta incluye `edicion_fuerza_mayor: true`, `campos_editados_fuerza_mayor: ["total_poblacion_afectada"]`.
-- GET de la misma localidad → `edicion_fuerza_mayor: true`, `campos_editados_fuerza_mayor: ["total_poblacion_afectada"]`.
-- Rol 6 edita localidad propia → `200`; `edicion_fuerza_mayor: false` (sin cambios de fuerza mayor).
-- Rol 6 edita localidad ajena → `403`.
+### curl
+La verificación de fuerza mayor de rol 1 se hace por `PUT /api/v2/edan/formularios/completo`; ver el flujo E2E y los resultados observados en [`EDAN_rol1_edita_completo_v292.md`](EDAN_rol1_edita_completo_v292.md) §10.
+- Rol 6/7 edita localidad propia por el PUT legacy → `200` (sin fuerza mayor).
+- Rol 6/7 edita localidad ajena por el PUT legacy → `403`.
 
 ### Regresión
 - Rol 1 editando su propia localidad: `edicion_fuerza_mayor=false` (no se considera fuerza mayor si es propia).
@@ -159,5 +160,5 @@ FROM edan.edan WHERE id_edan = (SELECT id_edan FROM edan.edan_localidades WHERE 
 ## 11. Notas
 - No hay dump nuevo por falta de cambio de datos de referencia (solo estructura); el dump actual `db_sinagersat_20261212_131144.sql` sigue vigente como línea base. Regenerar si el gemelo requiere dump post-cambio.
 - Pendiente explícito: commit final del working tree (paquetes AS, AT, AU, AV, AW y AX) según indique el usuario.
-- Si en el futuro se quiere deshabilitar la fuerza mayor para rol 1, revertir `ROLES_LOCALES` a `(6, 7)` y eliminar la lógica de `es_fuerza_mayor` en `update_localidad()`.
-- El recálculo del EDAN padre ocurre automáticamente en el mismo `UPDATE` de la localidad (misma transacción).
+- Si en el futuro se quiere deshabilitar la fuerza mayor para rol 1 por `/completo`, revertir `ROLES_ESCRITURA` a `(6, 7)` y eliminar `es_fm`/`_validar_rol1_sin_borrado`/`_registrar_fuerza_mayor` en `api/edan/service_v2_nuevas.py`.
+- El recálculo del EDAN padre ocurre en la fase final de `_aplicar_completo` (misma transacción final que la auditoría).

@@ -92,6 +92,7 @@ Auth: `module_permiso("RIDA")` (JWT). Roles de escritura RIDA: `1,2,6,7` (admin 
 | v2.62.0 / .1 / .2 / .3 | Almacenes (almacen, NEA, kardex, stock, PECOSA, beneficiarios, estados) |
 | v2.68.0 | UUID offline para empadronamiento |
 | v2.69.0 | Aprobaciones VIDECI (EDAN) |
+| v2.91.0 | Catálogo de tipo de documento de identidad (`cat_tipo_documento_identidad`) + FK/sync en integrante |
 
 ---
 
@@ -187,7 +188,7 @@ POST /rechazar              (terminal → RECHAZADA)
 
 ### 5.2 Empadronamiento (`/api/v2/rida/empadronamiento`)
 
-Catálogos: `GET /cat-tipo-albergue`, `/cat-estado-formulario`, `/cat-parentesco`, `/cat-tipo-discapacidad`.
+Catálogos: `GET /cat-tipo-albergue`, `/cat-estado-formulario`, `/cat-parentesco`, `/cat-tipo-discapacidad`, `/cat-tipo-documento-identidad`.
 
 Formularios: `GET /formularios`, `/mis`, `/{id}`; `POST`, `PUT`, `DELETE`.  
 Familias: `GET /formularios/{id}/familias`, `/familias/{id}`; `POST /formularios/{id}/familias`, `PUT/DELETE /familias/{id}`.  

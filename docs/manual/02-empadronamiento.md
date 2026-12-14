@@ -103,6 +103,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json
   "apellido": "Perez",
   "sexo": "M",
   "fecha_nacimiento": "1985-04-12",
+  "id_tipo_documento_identidad": 1,
   "tipo_documento": "CARNET",
   "numero_documento": "6543210",
   "id_parentesco": 1,
@@ -117,7 +118,12 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json
 | `gestante_semanas` | 0–45, solo si aplica (`NULL` si no) |
 | `lactante_meses` | 0–36, solo si aplica |
 | `id_discapacidad` / `id_enfermedad` | Claves a los catálogos |
-| `tipo_documento` | `CARNET` (default) o `CERTIFICADO` |
+| `id_tipo_documento_identidad` | FK al catálogo `rida.cat_tipo_documento_identidad` (si se envía, manda sobre `tipo_documento`) |
+| `tipo_documento` | `CARNET` (default) o `CERTIFICADO`; se sincroniza con la FK |
+
+**Catálogo de tipo de documento:** `GET /api/v2/rida/empadronamiento/cat-tipo-documento-identidad`
+(devuelve la lista completa: `CARNET` = "Carnet de Identidad", `CERTIFICADO` = "Certificado de Nacimiento").
+El endpoint acepta `id_tipo_documento_identidad` o el código `tipo_documento`; si se envían ambos, manda el id.
 
 **Regla de duplicados:** existe un índice único sobre `(tipo_documento, numero_documento, nombre, apellido, fecha_nacimiento)`. Si intentas registrar dos veces a la misma persona recibirás error `409/400` de duplicado — usa [la búsqueda](#7-buscar-personas) antes de crear.
 
@@ -131,6 +137,8 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json
 |---|---|
 | `busqueda` | texto libre: nombre, apellido o documento |
 | `nombre` | nombre exacto |
+| `tipo_documento` | código del catálogo: `CARNET` o `CERTIFICADO` |
+| `id_tipo_documento_identidad` | id del catálogo de tipo de documento |
 | + filtros geográficos | `id_municipio`, `id_departamento` |
 
 ```bash

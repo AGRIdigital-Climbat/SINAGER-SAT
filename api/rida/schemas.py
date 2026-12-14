@@ -30,6 +30,14 @@ class CatTipoDiscapacidadResponse(BaseModel):
     activo: bool | None = True
 
 
+class CatTipoDocumentoIdentidadResponse(BaseModel):
+    id_tipo_documento_identidad: int
+    codigo: str
+    nombre: str
+    orden: int | None = None
+    activo: bool | None = True
+
+
 # ============================================================================
 #  INTEGRANTE
 # ============================================================================
@@ -40,7 +48,8 @@ class IntegranteBase(BaseModel):
     sexo: str | None = Field(None, description="M o F")
     fecha_nacimiento: date | None = None
     numero_documento: str | None = Field(None, max_length=20, description="Número de carnet o certificado")
-    tipo_documento: str | None = Field("CARNET", description="CARNET o CERTIFICADO")
+    tipo_documento: str | None = Field("CARNET", description="Código del catálogo (CARNET o CERTIFICADO)")
+    id_tipo_documento_identidad: int | None = Field(None, description="FK a rida.cat_tipo_documento_identidad (si se envía, manda sobre tipo_documento)")
     id_parentesco: int | None = None
     es_jefe: bool | None = False
     gestante_semanas: int | None = Field(None, ge=0, le=45)
@@ -57,7 +66,10 @@ class IntegranteCreate(IntegranteBase):
 
 
 class IntegranteUpdate(IntegranteBase):
-    pass
+    # En actualización parcial no se debe resetear el tipo de documento si el
+    # cliente no lo envía (el default de IntegranteBase es "CARNET").
+    tipo_documento: str | None = None
+    id_tipo_documento_identidad: int | None = None
 
 
 class IntegranteResponse(BaseModel):
@@ -70,6 +82,8 @@ class IntegranteResponse(BaseModel):
     fecha_nacimiento: date | None = None
     numero_documento: str | None = None
     tipo_documento: str | None = None
+    tipo_documento_nombre: str | None = None
+    id_tipo_documento_identidad: int | None = None
     id_parentesco: int | None = None
     parentesco_nombre: str | None = None
     es_jefe: bool | None = False
@@ -461,7 +475,9 @@ class IntegranteReporteItem(BaseModel):
     empadronamiento (`fecha_creacion` del integrante, fallback la del
     formulario)."""
     numero_documento: str | None = Field(None, description="Nro. de documento (Carnet/DNI/otro)")
-    tipo_documento: str | None = Field(None, description="Tipo de documento (CARNET, CI, ...)")
+    tipo_documento: str | None = Field(None, description="Código del tipo de documento (CARNET, CERTIFICADO)")
+    tipo_documento_nombre: str | None = Field(None, description="Nombre del catálogo de tipo de documento")
+    id_tipo_documento_identidad: int | None = None
     nombre: str | None = None
     apellido: str | None = None
     nombre_completo: str | None = Field(None, description="apellido + nombre")
