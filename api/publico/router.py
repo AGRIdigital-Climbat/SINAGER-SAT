@@ -6,14 +6,27 @@ SuccessResponse (data + total cuando hay listas). Los datos vienen solo de
 vistas del esquema `publico` (agregados; sin datos personales ni rutas de
 archivos). Caché en memoria por endpoint (PUBLICO_CACHE_TTL segundos).
 """
-from fastapi import APIRouter, Depends
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from ..config import settings
 from ..database import get_db
 from ..response import SuccessResponse
+from ..repositorio import service as repositorio_service
 from . import service
 
 TAG = "Público > Métricas"
+
+# Solo estos tipos de declaratoria son descargables sin auth (codigos, no IDs).
+DECLARATORIA_TIPOS_PUBLICOS = {
+    "declaratoria_emergencia",
+    "declaratoria_desastre",
+    "declaratoria_emergencia_departamental",
+    "declaratoria_desastre_departamental",
+}
 
 router = APIRouter(prefix="/publico", tags=[TAG])
 
@@ -139,3 +152,31 @@ def censo_provincias(db: Session = Depends(get_db)):
 @router.get("/censo/municipios", summary="Censo 2024 por municipio (poblacion y personas por hogar)", tags=[TAG])
 def censo_municipios(db: Session = Depends(get_db)):
     return _ok("Censo por municipio", service.censo_municipios(db))
+
+
+# ------------------------------------------------------------- REPOSITORIO
+
+@router.get("/repositorio/documentos/{id_documento}/descargar", tags=[TAG],
+            summary="Descargar PDF público de declaratoria (solo 4 tipos)",
+            description="Descarga pública (sin auth) del PDF de documentos de declaratoria "
+                        "(emergencia/desastre, municipal/departamental). Devuelve 404 si el "
+                        "documento no existe, está inactivo o no es de esos tipos.")
+def descargar_documento_declaratoria_publico(id_documento: int, db: Session = Depends(get_db)):
+    doc = repositorio_service.get_documento(db, id_documento)
+    if not doc or not doc.get("activo"):
+        raise HTTPException(status_code=404, detail="Documento no encontrado o inactivo")
+    if (doc.get("tipo_codigo") or "") not in DECLARATORIA_TIPOS_PUBLICOS:
+        raise HTTPException(status_code=404, detail="Documento no encontrado o inactivo")
+
+    clean = (doc.get("path_archivo") or "").lstrip("/")
+    if clean.startswith("uploads/"):
+        clean = clean[len("uploads/"):]
+    filepath = Path(settings.UPLOAD_DIR) / clean
+    if not filepath.exists() or not filepath.is_file():
+        raise HTTPException(status_code=404, detail="Archivo no encontrado en servidor")
+
+    return FileResponse(
+        path=str(filepath),
+        media_type="application/pdf",
+        filename=doc.get("nombre_original") or f"documento_{id_documento}.pdf",
+    )

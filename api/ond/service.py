@@ -619,6 +619,32 @@ def por_evento(db: Session, f: dict | None = None, limit: int = 100, skip: int =
         })
     return out, int(total)
 
+DECLARATORIA_TIPOS_CODIGOS = (
+    "declaratoria_emergencia",
+    "declaratoria_desastre",
+    "declaratoria_emergencia_departamental",
+    "declaratoria_desastre_departamental",
+)
+
+DECLARATORIA_TIPOS_PUBLICOS = set(DECLARATORIA_TIPOS_CODIGOS)
+
+
+def _doc_urls(id_documento, tipo_codigo=None):
+    if not id_documento:
+        return None
+    base = f"/api/v2/repositorio/documentos/{int(id_documento)}"
+    # Descarga publica solo para los 4 tipos de declaratoria; el resto mantiene auth.
+    if tipo_codigo in DECLARATORIA_TIPOS_PUBLICOS:
+        url_descarga = f"/api/v2/publico/repositorio/documentos/{int(id_documento)}/descargar"
+    else:
+        url_descarga = f"{base}/descargar"
+    return {
+        "id_documento": int(id_documento),
+        "url_detalle": base,
+        "url_descarga": url_descarga,
+    }
+
+
 def declaratorias(db: Session, f: dict | None = None, limit: int = 100, skip: int = 0, todos: bool = False,
                   incluir_historico: bool = False):
     f = f or {}
@@ -631,7 +657,8 @@ def declaratorias(db: Session, f: dict | None = None, limit: int = 100, skip: in
                dc.nombre_documento, dc.codigo_documento, dc.id_departamento,
                dc.departamento, dc.id_municipio, dc.municipio, dc.codigo_ine_municipio,
                dc.id_edan, dc.id_evento_rida, dc.id_tipo_evento, dc.evento, dc.multievento,
-               dc.origen, dc.codigo_edan, dc.id_estado, dc.estado_edan
+               dc.origen, dc.codigo_edan, dc.id_estado, dc.estado_edan,
+               dc.id_tipo_documento, dc.tipo_documento_codigo, dc.tipo_documento_nombre
         FROM ond.v_declaratorias dc
         WHERE {dw}
         ORDER BY dc.fecha_promulgacion DESC NULLS LAST, dc.id_documento DESC
@@ -639,8 +666,12 @@ def declaratorias(db: Session, f: dict | None = None, limit: int = 100, skip: in
     """, qp)
     out = []
     for r in rows:
+        id_documento = r.get("id_documento")
         out.append({
-            "id_documento": r.get("id_documento"),
+            "id_documento": id_documento,
+            "id_tipo_documento": r.get("id_tipo_documento"),
+            "tipo_documento_codigo": r.get("tipo_documento_codigo"),
+            "tipo_documento_nombre": r.get("tipo_documento_nombre"),
             "nivel": r.get("nivel"),
             "tipo": r.get("tipo"),
             "numero_ley_decreto": r.get("codigo_documento") or r.get("nombre_documento"),
@@ -668,9 +699,40 @@ def declaratorias(db: Session, f: dict | None = None, limit: int = 100, skip: in
             "id_estado": r.get("id_estado"),
             "estado_edan": r.get("estado_edan"),
             "origen": r.get("origen"),
+            "documento": _doc_urls(id_documento, r.get("tipo_documento_codigo")),
             "fuente": "Repositorio (OND)",
         })
     return out, int(total)
+
+
+def declaratorias_catalogo_tipos(db: Session, f: dict | None = None, incluir_historico: bool = False):
+    f = f or {}
+    dw, dp = _decl_where(f, incluir_historico)
+    rows = _rows(db, f"""
+        SELECT td.id_tipo_documento, td.codigo, td.nombre, td.descripcion, td.orden, td.activo,
+               COALESCE(c.cantidad, 0) AS cantidad
+        FROM repositorio.tipo_documento td
+        LEFT JOIN (
+            SELECT dc.id_tipo_documento, COUNT(*)::int AS cantidad
+            FROM ond.v_declaratorias dc
+            WHERE {dw}
+            GROUP BY dc.id_tipo_documento
+        ) c ON c.id_tipo_documento = td.id_tipo_documento
+        WHERE td.codigo IN :codigos
+        ORDER BY td.orden, td.nombre
+    """, {**dp, "codigos": DECLARATORIA_TIPOS_CODIGOS})
+    out = []
+    for r in rows:
+        out.append({
+            "id_tipo_documento": r.get("id_tipo_documento"),
+            "codigo": r.get("codigo"),
+            "nombre": r.get("nombre"),
+            "descripcion": r.get("descripcion"),
+            "orden": r.get("orden"),
+            "activo": bool(r.get("activo")),
+            "cantidad": int(r.get("cantidad") or 0),
+        })
+    return out
 
 
 def atenciones_resumen(db: Session, f: dict | None = None, incluir_historico: bool = False):

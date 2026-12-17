@@ -129,7 +129,9 @@ def declaratorias(
                         nivel=nivel, tipo=tipo)
     data, total = service.declaratorias(db, f, limit=limit, skip=skip, todos=todos,
                                         incluir_historico=incluir_historico)
-    return SuccessResponse(message="Declaratorias listadas", data=data, total=total)
+    catalogo_tipos = service.declaratorias_catalogo_tipos(db, f, incluir_historico=incluir_historico)
+    return {**SuccessResponse(message="Declaratorias listadas", data=data, total=total).model_dump(),
+            "catalogo_tipos": catalogo_tipos}
 
 
 @router.get("/atenciones/resumen", tags=[TAG],
