@@ -722,11 +722,11 @@ Escrita por el `AuditMiddleware` de la API (§10.9), solo para respuestas `< 400
 
 Índices: `documentos_pkey` · `idx_documentos_edan` · `idx_documentos_evento_rida` · `idx_documentos_tipo` · `idx_documentos_municipio/departamento/provincia` · `idx_documentos_fecha DESC` · `idx_documentos_fecha_doc DESC` · `idx_documentos_nombre` · `idx_documentos_activo (WHERE activo)` · `idx_documentos_firma_digital (WHERE tiene_firma_digital AND activo)`.
 
-### 6.2 `repositorio.tipo_documento` (9 col, 31 filas)
+### 6.2 `repositorio.tipo_documento` (9 col, 37 filas / 33 activas)
 
 `id_tipo_documento` PK · `codigo varchar(50)` NN **UQ** · `nombre varchar(100)` NN · `descripcion text` · `orden int 0` · `activo bool true` · `requiere_versionado bool false` · `extensiones_permitidas varchar(50) 'pdf'` · `tamano_maximo_bytes int 52428800` (50 MB).
 
-Catálogo real (31): `informe_legal`, `informe_tecnico`, `informe_financiero`, `ley_municipal`, `resolucion_alcaldicia`, `edan_firmado`, `otro`, `declaratoria_desastre`, `lista_familias`, `fotograma_evento`(inactivo), `certificacion_presupuestaria`, `solicitud_viceministro`, `solicitud_mae`, `informe_validacion_departamental`(inactivo), `nota_elevacion`(inactivo), `informe_factibilidad_departamental`, `requerimiento_umee`, `informe_necesidades_umee`, `proforma_empresa`, `documentacion_legal_empresa`, `informe_inicio_especificaciones`, `contratacion_empresa`, `solicitud_salida_bienes`, `acta_salida_almacen`, `acta_entrega_recepcion`, `planilla_trabajo`, `acta_conformidad`, `informe_comision`, `acta_descargo_umee`, `carpeta_descargo`(inactivo), `solicitud_ayuda`.
+Catálogo real (37, ordenado por `orden, nombre`): `informe_legal`, `informe_tecnico`, `solicitud_ayuda`, `informe_financiero`, `ley_municipal`, `resolucion_alcaldicia`, `edan_firmado`, `declaratoria_emergencia_departamental`, `declaratoria_emergencia` (municipal), `declaratoria_desastre_departamental`, `declaratoria_desastre` (municipal), `RIDA_Empadronamiento`, `lista_familias`, `fotograma_evento`(inactivo), `certificacion_presupuestaria`, `solicitud_viceministro`, `solicitud_mae`, `informe_validacion_departamental`(inactivo), `nota_elevacion`(inactivo), `informe_factibilidad_departamental`, `requerimiento_umee`, `informe_necesidades_umee`, `proforma_empresa`, `documentacion_legal_empresa`, `informe_inicio_especificaciones`, `contratacion_empresa`, `solicitud_salida_bienes`, `acta_salida_almacen`, `acta_entrega_recepcion`, `planilla_trabajo`, `acta_conformidad`, `informe_comision`, `acta_descargo_umee`, `carpeta_descargo`(inactivo), `evidencia_entrega`, `mapas`, `otro`.
 
 ---
 
