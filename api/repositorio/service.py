@@ -22,10 +22,10 @@ def _rows(db: Session, query: str, params: dict) -> list:
 
 
 # ============================================================================
-#  ORIGEN DEL DOCUMENTO (EDAN / RIDA / DOC_PRECEDENTE)
+#  ORIGEN DEL DOCUMENTO (EDAN / RIDA / DOC_PRECEDENTE / OTROS)
 # ============================================================================
-#  Columna explicita 'origen' (v2.65.0): EDAN, RIDA o DOC_PRECEDENTE.
-#  Fallback defensivo para entornos previos a la migracion.
+#  Columna explicita 'origen' (v2.65.0, ampliada v2.95.0): EDAN, RIDA,
+#  DOC_PRECEDENTE u OTROS. Fallback defensivo para entornos previos a la migracion.
 _ORIGEN_SQL = (
     "COALESCE(d.origen, CASE WHEN d.id_evento_rida IS NULL THEN 'EDAN' ELSE 'RIDA' END) "
     "AS origen"
@@ -177,9 +177,9 @@ def resolver_destino_documento(
 ) -> dict | None:
     """Valida el destino de un documento y devuelve los ids ya resueltos.
 
-    EDAN/RIDA mantienen contrato existente. Para DOC_PRECEDENTE (respaldo
-    municipal, sin id_edan/id_evento_rida) el destino se resuelve en el router
-    con la geo del formulario.
+    EDAN/RIDA mantienen contrato existente. Para DOC_PRECEDENTE/OTROS
+    (respaldo/otros, sin id_edan/id_evento_rida) el destino se resuelve en el
+    router con la geo del formulario.
     """
     if id_edan is None and id_evento_rida is None:
         raise ValueError("Se debe enviar id_edan o id_evento_rida")
@@ -223,8 +223,11 @@ def normalizar_codigo_documento(codigo: str | None) -> str | None:
     return cod or None
 
 
-def generar_codigo_documento(db: Session, id_municipio: int | None) -> str:
-    """Codigo autogenerado para DOC_PRECEDENTE: RES-{codigo_ine}-{YYYY}-{sec:05d}.
+def generar_codigo_documento(db: Session, id_municipio: int | None, origen: str = "DOC_PRECEDENTE") -> str:
+    """Codigo autogenerado para documentos de respaldo (sin EDAN/RIDA).
+
+    - DOC_PRECEDENTE: RES-{codigo_ine}-{YYYY}-{sec:05d}
+    - OTROS:          OTROS-{codigo_ine}-{YYYY}-{sec:05d}
 
     Usa la secuencia repositorio.codigo_documento_seq (sin condiciones de carrera
     entre workers uvicorn).
@@ -236,7 +239,8 @@ def generar_codigo_documento(db: Session, id_municipio: int | None) -> str:
         if row and row["codigo_ine"]:
             codigo_ine = str(row["codigo_ine"])
     seq = db.execute(text("SELECT nextval('repositorio.codigo_documento_seq')")).scalar()
-    return f"RES-{codigo_ine}-{datetime_type.now().year}-{int(seq):05d}"
+    prefijo = "OTROS" if (origen or "").upper() == "OTROS" else "RES"
+    return f"{prefijo}-{codigo_ine}-{datetime_type.now().year}-{int(seq):05d}"
 
 
 def upload_documento(
@@ -263,7 +267,7 @@ def upload_documento(
 ) -> int:
     """Inserta un nuevo documento PDF (sin versionado).
 
-    'origen' lo define la ruta de subida (EDAN, RIDA, DOC_PRECEDENTE).
+    'origen' lo define la ruta de subida (EDAN, RIDA, DOC_PRECEDENTE, OTROS).
     Si no se indica, se infiere por compatibilidad.
     """
     if origen is None:
@@ -581,8 +585,8 @@ def list_documentos_filtrados(
 ):
     """Listado general de documentos (vista nacional) con filtros y paginación.
 
-    Incluye EDAN, RIDA y DOC_PRECEDENTE. 'total' es el total sin paginar con
-    los mismos filtros. `id_edan` usa la regla 'id_edan gana': solo empareja
+    Incluye EDAN, RIDA, DOC_PRECEDENTE y OTROS. 'total' es el total sin paginar
+    con los mismos filtros. `id_edan` usa la regla 'id_edan gana': solo empareja
     documentos de origen EDAN (los RIDA que heredan el id se excluyen; ver
     GET /edan/{id_edan}/documentos para la vista completa).
     """
@@ -625,9 +629,9 @@ def list_documentos_by_codigo(
 ):
     """Documentos activos de un grupo por su CODIGO VISIBLE.
 
-    Acepta cualquiera de los tres: `codigo_edan` (EDAN, p. ej.
-    070101/2026/003), `rida.evento_rida.codigo` (RIDA, p. ej. 070101/2026/003-R)
-    o `codigo_documento` (DOC_PRECEDENTE). Comparacion sin distinguir
+    Acepta: `codigo_edan` (EDAN, p. ej. 070101/2026/003),
+    `rida.evento_rida.codigo` (RIDA, p. ej. 070101/2026/003-R) o
+    `codigo_documento` (DOC_PRECEDENTE/OTROS). Comparacion sin distinguir
     mayusculas. Devuelve (rows, total) reciente primero, misma forma que el
     listado general.
     """
@@ -641,7 +645,7 @@ def list_documentos_by_codigo(
 
 _GRUPO_KEY_SQL = """
     CASE
-        WHEN COALESCE(d.origen, CASE WHEN d.id_evento_rida IS NULL THEN 'EDAN' ELSE 'RIDA' END) = 'DOC_PRECEDENTE'
+        WHEN COALESCE(d.origen, CASE WHEN d.id_evento_rida IS NULL THEN 'EDAN' ELSE 'RIDA' END) IN ('DOC_PRECEDENTE', 'OTROS')
             THEN COALESCE(d.codigo_documento, 'DOC-' || d.id_documento::text)
         WHEN COALESCE(d.origen, CASE WHEN d.id_evento_rida IS NULL THEN 'EDAN' ELSE 'RIDA' END) = 'RIDA'
             THEN 'EV-' || COALESCE(d.id_evento_rida::text, d.id_documento::text)
@@ -676,16 +680,16 @@ def list_documentos_grupos(
     """Listado AGRUPADO del repositorio: un grupo por expediente/entidad padre.
 
     Regla de agrupacion (unica fuente de verdad):
-      - origen RIDA           -> grupo por id_evento_rida (aunque herede id_edan:
-                                 se mantiene como RIDA, no se mezcla con el EDAN)
-      - origen EDAN           -> grupo por id_edan
-      - origen DOC_PRECEDENTE -> grupo por codigo_documento (si faltara, el
-                                 propio documento forma su grupo)
+      - origen RIDA                -> grupo por id_evento_rida (aunque herede id_edan:
+                                      se mantiene como RIDA, no se mezcla con el EDAN)
+      - origen EDAN                -> grupo por id_edan
+      - origen DOC_PRECEDENTE/OTROS -> grupo por codigo_documento (si faltara, el
+                                      propio documento forma su grupo)
 
     Identidad visible: `clave` es el CODIGO REAL
     del grupo: `edan.edan.codigo_edan` (p. ej. 070101/2026/003) para EDAN,
     `rida.evento_rida.codigo` (p. ej. 070101/2026/003-R) para RIDA y el mismo
-    `codigo_documento` para DOC_PRECEDENTE. Solo si el padre careciera de
+    `codigo_documento` para DOC_PRECEDENTE/OTROS. Solo si el padre careciera de
     codigo se usa el fallback tecnico ED-<id>/EV-<id>/DOC-<id_documento>.
 
     Copias EXACTAS por hash (sin apis nuevas): `documentos_compartidos` y
@@ -744,7 +748,7 @@ def list_documentos_grupos(
             END AS clave,
             min(d.id_edan) AS id_edan,
             min(d.id_evento_rida) AS id_evento_rida,
-            CASE WHEN {tipo_expr} = 'DOC_PRECEDENTE'
+            CASE WHEN {tipo_expr} IN ('DOC_PRECEDENTE', 'OTROS')
                  THEN min(COALESCE(d.codigo_documento,
                                    'DOC-' || d.id_documento::text))
             END AS codigo_documento,
@@ -865,14 +869,14 @@ def repositorio_todo(
 ):
     """Todo el repositorio en UNA respuesta, por secciones de origen.
 
-    data = {"EDAN": {...}, "RIDA": {...}, "DOC_PRECEDENTE": {...}}. Cada seccion
-    contiene `grupos` (misma fila que modo=agrupado: clave=codigo real,
+    data = {"EDAN": {...}, "RIDA": {...}, "DOC_PRECEDENTE": {...}, "OTROS": {...}}.
+    Cada seccion contiene `grupos` (misma fila que modo=agrupado: clave=codigo real,
     total_documentos, fechas, documentos_compartidos, comparte_con) con los
     `documentos` de cada grupo anidados. Obedece todos los filtros (geografia,
     fechas, tipo, q, etc.). `limite_documentos` (default 500, duro) acota el
     listado anidado por payload; si recorta, la seccion marca `truncateda`.
     Reglas de negocio identicas al agrupado: RIDA no se mezcla con el EDAN
-    heredado; DOC_PRECEDENTE agrupa por codigo_documento tal cual.
+    heredado; DOC_PRECEDENTE/OTROS agrupan por codigo_documento tal cual.
     """
     groups, _ = list_documentos_grupos(
         db, origen=origen, codigo_documento=codigo_documento,
@@ -936,8 +940,8 @@ def repositorio_todo(
         docs_map.setdefault((r["tipo"], r["clave"]), []).append(r)
 
     secciones = {}
-    for tipo in ("EDAN", "RIDA", "DOC_PRECEDENTE"):
-        grupos = []
+    for tipo in ("EDAN", "RIDA", "DOC_PRECEDENTE", "OTROS"):
+        grupos_tipo = []
         total_docs = 0
         listados = 0
         for g in groups:
@@ -946,13 +950,13 @@ def repositorio_todo(
             doc_hijos = docs_map.get((g["tipo"], g["clave"]), [])
             total_docs += g["total_documentos"]
             listados += len(doc_hijos)
-            grupos.append({**g, "documentos": doc_hijos})
+            grupos_tipo.append({**g, "documentos": doc_hijos})
         secciones[tipo] = {
-            "total_grupos": len(grupos),
+            "total_grupos": len(grupos_tipo),
             "total_documentos": total_docs,
             "documentos_listados": listados,
             "truncateda": listados < total_docs,
-            "grupos": grupos,
+            "grupos": grupos_tipo,
         }
 
     total_general = sum(s["total_documentos"] for s in secciones.values())

@@ -67,18 +67,18 @@ class DocumentoUpdate(BaseModel):
     activo: Optional[bool] = None
     codigo_documento: Optional[str] = Field(
         None, max_length=64,
-        description="Clave de agrupación/expediente (DOC_PRECEDENTE). Se normaliza a MAYÚSCULAS.")
+        description="Clave de agrupación/expediente (DOC_PRECEDENTE/OTROS). Se normaliza a MAYÚSCULAS.")
 
 
 class DocumentoResponse(BaseModel):
     id_documento: int
     # Vínculos según origen: EDAN/RIDA pueden tener id_edan/id_evento_rida;
-    # DOC_PRECEDENTE (respaldo municipal) no tiene ninguno.
+    # DOC_PRECEDENTE/OTROS (respaldo/otros) no tiene ninguno.
     id_edan: Optional[int] = None
     id_evento_rida: Optional[int] = None
-    # Origen explícito (asignado por la ruta de subida): EDAN, RIDA, DOC_PRECEDENTE.
+    # Origen explícito (asignado por la ruta de subida): EDAN, RIDA, DOC_PRECEDENTE, OTROS.
     origen: Optional[str] = None
-    # Clave de agrupación/rastreo de DOC_PRECEDENTE (null en EDAN/RIDA).
+    # Clave de agrupación/rastreo de DOC_PRECEDENTE/OTROS (null en EDAN/RIDA).
     codigo_documento: Optional[str] = None
     # Derivados de resultado_firma: cuantas firmas tiene y si se pudo validar.
     cantidad_firmas: int = 0
@@ -131,7 +131,7 @@ class DocumentoCopiaResponse(BaseModel):
 
 class GrupoCoincidenciaResponse(BaseModel):
     """Grupo hermano con el que se comparten documentos idénticos por hash."""
-    tipo: str = Field(..., description="EDAN | RIDA | DOC_PRECEDENTE")
+    tipo: str = Field(..., description="EDAN | RIDA | DOC_PRECEDENTE | OTROS")
     clave: str = Field(..., description="Codigo real del grupo: codigo_edan, "
                        "codigo de evento RIDA o codigo_documento")
     documentos_comunes: int
@@ -144,10 +144,10 @@ class GrupoCoincidenciaResponse(BaseModel):
 class DocumentoGrupoResponse(BaseModel):
     """Fila de GET /repositorio/documentos?modo=agrupado (un grupo/expediente)."""
     tipo: str = Field(..., description="EDAN (por id_edan) | RIDA (por id_evento_rida, "
-                        "aunque herede id_edan) | DOC_PRECEDENTE (por codigo_documento)")
+                        "aunque herede id_edan) | DOC_PRECEDENTE/OTROS (por codigo_documento)")
     clave: str = Field(..., description="Codigo real del grupo: `codigo_edan` "
                        "(EDAN), `rida.evento_rida.codigo` (RIDA, p. ej. "
-                       "070101/2026/003-R) o `codigo_documento` (DOC_PRECEDENTE, "
+                       "070101/2026/003-R) o `codigo_documento` (DOC_PRECEDENTE/OTROS, "
                        "tal cual se puso). Fallback ED-<id>/EV-<id>/DOC-<id> solo "
                        "si el padre no tuviera codigo")
     id_edan: Optional[int] = Field(None, description="EDAN del grupo (EDAN y, heredado, RIDA)")

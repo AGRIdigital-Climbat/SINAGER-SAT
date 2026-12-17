@@ -130,7 +130,7 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
     # ============================================================================
     #  SUBIR DOCUMENTOS (solo PDF, sin versionado)
     # ============================================================================
-    #  El repositorio es compartido por EDAN, RIDA y DOC_PRECEDENTE. Las rutas
+    #  El repositorio es compartido por EDAN, RIDA, DOC_PRECEDENTE y OTROS. Las rutas
     #  de EDAN/RIDA se mantienen (produccion). La etiqueta de origen se asigna
     #  automaticamente segun la ruta de subida.
 
@@ -339,18 +339,20 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         return SuccessResponse(message="Documento subido correctamente", data=doc)
 
     @router.post("/documentos", status_code=201, tags=[TAG_DOCS],
-                 summary="Subir PDF de respaldo municipal (DOC_PRECEDENTE)",
-                 description="Tercera vía de subida (respaldo municipal). Sube un PDF general fuera de EDAN/RIDA.\n\n"
-                             "Origen asignado automáticamente por la ruta: **DOC_PRECEDENTE**. Subida municipal, "
-                             "con vista/consulta a nivel nacional mediante filtros geográficos.\n\n"
+                 summary="Subir PDF de respaldo (DOC_PRECEDENTE / OTROS)",
+                 description="Tercera vía de subida (respaldo general). Sube un PDF fuera de EDAN/RIDA.\n\n"
+                             "Origen: **DOC_PRECEDENTE** (respaldo municipal, default) u **OTROS** (otros documentos), "
+                             "según el campo `origen`. Subida con vista/consulta a nivel nacional mediante filtros geográficos.\n\n"
                              "**Multipart** (mismos campos que EDAN/RIDA): `file` (PDF, max 50MB), "
                              "`id_tipo_documento`, `id_departamento`, `id_provincia`, `id_municipio`, "
+                             "`origen` (`DOC_PRECEDENTE`|`OTROS`, default `DOC_PRECEDENTE`), "
                              "`fecha_publicacion` (YYYY-MM-DD) o `fecha_documento` (YYYY-MM-DD, legacy), "
                              "`nombre_documento`, `observaciones` (texto libre, opcional).\n\n"
                              "**`codigo_documento` (opcional, máx 64)**: clave de rastreo/agrupación tipo "
-                             "`id_edan`/`id_evento_rida` para respaldos. Se normaliza a MAYÚSCULAS y NO es única: "
+                             "`id_edan`/`id_evento_rida`. Se normaliza a MAYÚSCULAS y NO es única: "
                              "varios documentos pueden compartir el mismo código (expediente). Si no se envía, la "
-                             "API genera uno `RES-{codigo_ine}-{YYYY}-{sec}` y lo devuelve en la respuesta; "
+                             "API genera uno y lo devuelve en la respuesta (`RES-{codigo_ine}-{YYYY}-{sec}` para "
+                             "DOC_PRECEDENTE, `OTROS-{codigo_ine}-{YYYY}-{sec}` para OTROS); "
                              "reenvíe ese código en subidas futuras para anexar documentos al mismo expediente.\n\n"
                              "No requiere `id_edan` ni `id_evento_rida`. El documento queda vinculado al municipio "
                              "y al usuario autenticado que lo sube (`id_usuario_subio`).\n\n"
@@ -361,6 +363,9 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         id_departamento: int = Form(...),
         id_provincia: int = Form(...),
         id_municipio: int = Form(...),
+        origen: Literal["DOC_PRECEDENTE", "OTROS"] = Form(
+            "DOC_PRECEDENTE",
+            description="Origen del respaldo: DOC_PRECEDENTE (municipal, default) u OTROS."),
         fecha_publicacion: str | None = Form(
             None, description="Fecha de publicación (YYYY-MM-DD). Si no se envía, se usa fecha_documento."),
         fecha_documento: str | None = Form(
@@ -369,27 +374,27 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         observaciones: str | None = Form(None, description="Texto libre (opcional)"),
         codigo_documento: str | None = Form(
             None, max_length=64,
-            description="Clave de agrupación/expediente (opcional). Si falta se autogenera RES-{codigo_ine}-{YYYY}-{sec}."),
+            description="Clave de agrupación/expediente (opcional). Si falta se autogenera (RES-.../OTROS-...)."),
         db: Session = Depends(get_db),
         _user=Depends(get_current_user),
     ):
-        """Sube un PDF de respaldo municipal (DOC_PRECEDENTE).
+        """Sube un PDF de respaldo (DOC_PRECEDENTE u OTROS).
 
         `codigo_documento`: si el cliente lo envía, el documento se une a ese
-        expediente; si no, se autogenera con la secuencia de la BD.
+        expediente; si no, se autogenera (prefijo según origen) con la secuencia de la BD.
         """
         cod = service.normalizar_codigo_documento(codigo_documento)
         if cod is not None and len(cod) > 64:
             raise HTTPException(status_code=400,
                                 detail="codigo_documento no puede exceder 64 caracteres")
         if cod is None:
-            cod = service.generar_codigo_documento(db, id_municipio)
+            cod = service.generar_codigo_documento(db, id_municipio, origen)
 
         destino = {
             "id_edan": None,
             "id_evento_rida": None,
             "id_municipio": id_municipio,
-            "origen": "DOC_PRECEDENTE",
+            "origen": origen,
         }
         doc = await _procesar_subida(
             db=db, _user=_user, file=file, destino=destino,
@@ -485,14 +490,14 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
                 response_model=DataListResponse[Union[DocumentoGrupoResponse, DocumentoResponse]],
                 responses=_EJEMPLOS_GET_DOCUMENTOS,
                 summary="Listar documentos (vista nacional, agrupado por expediente)",
-                description="Listado general del repositorio (EDAN + RIDA + DOC_PRECEDENTE), vista nacional.\n\n"
+                description="Listado general del repositorio (EDAN + RIDA + DOC_PRECEDENTE + OTROS), vista nacional.\n\n"
                             "**Por defecto devuelve GRUPOS** (`modo=agrupado`): un grupo por entidad "
                             "padre/expediente — RIDA por `id_evento_rida` (se mantiene como RIDA aunque "
-                            "herede `id_edan`), EDAN por `id_edan`, DOC_PRECEDENTE por `codigo_documento`— "
+                            "herede `id_edan`), EDAN por `id_edan`, DOC_PRECEDENTE/OTROS por `codigo_documento`— "
                             "con `total_documentos`, geografía, fechas máximas y su **código real** en "
                             "`clave` (`codigo_edan` para EDAN, "
                             "`rida.evento_rida.codigo` para RIDA, "
-                            "`codigo_documento` para DOC_PRECEDENTE). "
+                            "`codigo_documento` para DOC_PRECEDENTE/OTROS). "
                             "`data` es la lista de grupos y `total` el nº de **grupos** sin paginar.\n\n"
                             "Con `modo=plano` devuelve los documentos individuales (contrato clásico "
                             "reciente primero). Para el detalle de un grupo reenvíe sus claves como "
@@ -517,10 +522,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         todos: bool = Query(False, description="Devolver todos sin paginar (ignora limit/skip)"),
         modo: Literal["agrupado", "plano"] = Query(
             "agrupado", description="agrupado: un grupo por expediente/padre con total_documentos; plano: lista de documentos"),
-        origen: Literal["EDAN", "RIDA", "DOC_PRECEDENTE"] | None = Query(
-            None, description="Filtrar por origen: EDAN, RIDA o DOC_PRECEDENTE"),
+        origen: Literal["EDAN", "RIDA", "DOC_PRECEDENTE", "OTROS"] | None = Query(
+            None, description="Filtrar por origen: EDAN, RIDA, DOC_PRECEDENTE u OTROS"),
         codigo_documento: str | None = Query(
-            None, max_length=64, description="Filtrar por clave de agrupación/expediente (DOC_PRECEDENTE)"),
+            None, max_length=64, description="Filtrar por clave de agrupación/expediente (DOC_PRECEDENTE/OTROS)"),
         codigo_grupo: str | None = Query(
             None, max_length=80,
             description="Código real del grupo en cualquier origen: codigo_edan "
@@ -595,16 +600,16 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
                             "`tiene_firma_digital`, `include_inactive`). "
                             "Reglas de negocio identicas al modo agrupado: los RIDA "
                             "viven solo en su seccion (aunque hereden `id_edan`); "
-                            "DOC_PRECEDENTE agrupa por `codigo_documento` tal cual.\n\n"
+                            "DOC_PRECEDENTE/OTROS agrupan por `codigo_documento` tal cual.\n\n"
                             "`limite_documentos` (default 500, max 2000) acota los "
                             "documentos anidados por peso; si recorta, la seccion "
                             "marca `truncateda: true` (los conteos `total_*` siguen "
                             "siendo los reales).\n\n" + _CAMPOS_FIRMA)
     def listar_repositorio_todo(
-        origen: Literal["EDAN", "RIDA", "DOC_PRECEDENTE"] | None = Query(
+        origen: Literal["EDAN", "RIDA", "DOC_PRECEDENTE", "OTROS"] | None = Query(
             None, description="Limitar a una seccion (las otras se devuelven vacias)"),
         codigo_documento: str | None = Query(None, max_length=64,
-            description="Expediente DOC_PRECEDENTE"),
+            description="Expediente DOC_PRECEDENTE/OTROS"),
         codigo_grupo: str | None = Query(None, max_length=80,
             description="Codigo real del grupo en cualquier origen"),
         id_edan: int | None = Query(None, description="Solo documentos de origen EDAN de ese EDAN"),
@@ -628,7 +633,7 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
         db: Session = Depends(get_db),
         _user=Depends(get_current_user),
     ):
-        """Todo el repositorio por secciones (EDAN/RIDA/DOC_PRECEDENTE) con grupos y documentos anidados."""
+        """Todo el repositorio por secciones (EDAN/RIDA/DOC_PRECEDENTE/OTROS) con grupos y documentos anidados."""
         data, total = service.repositorio_todo(
             db, origen=origen, codigo_documento=codigo_documento,
             codigo_grupo=codigo_grupo, id_edan=id_edan, id_evento_rida=id_evento_rida,
@@ -652,7 +657,7 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
                             "real** coincide con el dado: `codigo_edan` de un EDAN "
                             "(p. ej. 070101/2026/003), `rida.evento_rida.codigo` "
                             "(p. ej. 070101/2026/003-R) o `codigo_documento` de un "
-                            "expediente DOC_PRECEDENTE (RES-... o el puesto por el "
+                            "expediente DOC_PRECEDENTE/OTROS (RES-.../OTROS-... o el puesto por el "
                             "municipio). Sin distinguir mayúsculas. Orden reciente "
                             "primero con paginación `limit`/`skip`/`todos`.\n\n" + _CAMPOS_FIRMA)
     def listar_documentos_codigo(
@@ -718,10 +723,10 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
     @router.get("/documentos/filtrar", tags=[TAG_DOCS],
                 response_model=DataListResponse[DocumentoResponse],
                 summary="Filtrar documentos por metadata estructurada (compatibilidad)",
-                description="Listado con filtros (EDAN + RIDA + DOC_PRECEDENTE). Mantiene compatibilidad con clientes existentes.\n\n"
+                description="Listado con filtros (EDAN + RIDA + DOC_PRECEDENTE + OTROS). Mantiene compatibilidad con clientes existentes.\n\n"
                             "Se recomienda el endpoint general `GET /repositorio/documentos`.\n\n" + _CAMPOS_FIRMA)
     def filtrar_documentos(
-        origen: Literal["EDAN", "RIDA", "DOC_PRECEDENTE"] | None = Query(None, description="Origen"),
+        origen: Literal["EDAN", "RIDA", "DOC_PRECEDENTE", "OTROS"] | None = Query(None, description="Origen"),
         codigo_documento: str | None = Query(None, max_length=64, description="Clave de agrupación/expediente"),
         codigo_grupo: str | None = Query(
             None, max_length=80,
@@ -776,7 +781,7 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
     def buscar_documentos(
         q: str = Query(..., description="Término a buscar en nombre_documento o nombre_original"),
         id_municipio: int | None = Query(None, description="Limitar búsqueda a un municipio"),
-        origen: Literal["EDAN", "RIDA", "DOC_PRECEDENTE"] | None = Query(None, description="Limitar a un origen"),
+        origen: Literal["EDAN", "RIDA", "DOC_PRECEDENTE", "OTROS"] | None = Query(None, description="Limitar a un origen"),
         limit: int = Query(50, ge=1, le=200, description="Máximo 200 resultados"),
         skip: int = Query(0, ge=0, description="Saltar registros (paginación)"),
         todos: bool = Query(False, description="true = devolver todos sin LIMIT/OFFSET"),
@@ -867,18 +872,18 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
     #  ACTUALIZAR / ELIMINAR
     # ============================================================================
 
-    DIAS_MAX_DOC_PRECEDENTE = 3  # ventana para editar/eliminar respaldos municipales
+    DIAS_MAX_DOC_RESPALDO = 3  # ventana para editar/eliminar respaldos (DOC_PRECEDENTE/OTROS)
 
     def _validar_permiso_doc_precedente(doc: dict, _user: dict) -> None:
-        """Restringe edición/eliminación de DOC_PRECEDENTE (3ª API).
+        """Restringe edición/eliminación de documentos de respaldo (3ª API).
 
-        Aplica SOLO a documentos con origen DOC_PRECEDENTE: los puede editar o
+        Aplica a documentos con origen DOC_PRECEDENTE u OTROS: los puede editar o
         eliminar únicamente el usuario que los subió y hasta 72 h (3 días)
         después de la subida. Los documentos EDAN y RIDA conservan el
-        comportamiento anterior.
+        comportamiento anterior. (Nombre conservado por compatibilidad interna.)
         """
         origen = (doc.get("origen") or "").upper()
-        if origen != "DOC_PRECEDENTE":
+        if origen not in ("DOC_PRECEDENTE", "OTROS"):
             return
 
         if int(doc.get("id_usuario_subio") or 0) != int(_user.get("id_usuario") or 0):
@@ -894,7 +899,7 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
                 detail="No se pudo validar la antigüedad del documento",
             )
         ahora = datetime.now(fecha_subida.tzinfo) if fecha_subida.tzinfo else datetime.now()
-        if ahora - fecha_subida > timedelta(days=DIAS_MAX_DOC_PRECEDENTE):
+        if ahora - fecha_subida > timedelta(days=DIAS_MAX_DOC_RESPALDO):
             raise HTTPException(
                 status_code=403,
                 detail="No se puede editar ni eliminar: han pasado más de 3 días desde la subida",
@@ -903,7 +908,7 @@ def create_repositorio_router(require_module: bool = False) -> APIRouter:
     @router.put("/documentos/{id_documento}", tags=[TAG_DOCS],
             summary="Actualizar metadata del documento",
             description="Solo `observaciones` (texto libre) y `activo` son modificables (PUT parcial).\n\n"
-                        "**DOC_PRECEDENTE** (3ª API): solo el usuario que lo subió y dentro de las 72 h "
+                        "**DOC_PRECEDENTE/OTROS** (3ª API): solo el usuario que lo subió y dentro de las 72 h "
                         "(3 días) desde la subida; fuera de eso responde **403**. No aplica a EDAN/RIDA.")
     def actualizar_documento(
         id_documento: int,
